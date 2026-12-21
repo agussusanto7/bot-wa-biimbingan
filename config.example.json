@@ -1,0 +1,67 @@
+{
+  "mode": "TEST",
+  "dryRun": true,
+  "usePairingCode": false,
+  "pairingPhoneNumber": "",
+  "groups": {
+    "TEST": {
+      "nameMatch": "Agus siuu",
+      "jid": null
+    },
+    "PROD": {
+      "nameMatch": "Bimbingan TA (B.Nur Hayatin)",
+      "jid": null
+    }
+  },
+  "allowedTriggerSenders": {
+    "TEST": {
+      "jids": [],
+      "nameIncludes": ["Agus siuu Bot"],
+      "allowAnySenderInTest": true
+    },
+    "PROD": {
+      "jids": [],
+      "nameIncludes": ["Nurhay", "ibu Nurhay"],
+      "allowAnySenderInTest": false
+    }
+  },
+  "team": [
+    {
+      "display": "Vinito",
+      "aliases": ["vinito", "vito", "vinito adrian", "vinito adrian prakoso"]
+    },
+    {
+      "display": "Agus",
+      "aliases": ["agus", "agus susanto"]
+    },
+    {
+      "display": "Richa",
+      "aliases": ["richa", "richa cinta", "richa cinta sari"]
+    }
+  ],
+  "rules": {
+    "excludeSectionKeywords": [
+      "sudah daftar sidang",
+      "sdh daftar sidang",
+      "bab 4",
+      "siap sidang",
+      "jalur publikasi",
+      "belum pernah bimbingan",
+      "kendala isi samanta",
+      "kelas tki"
+    ],
+    "preferredDays": ["kamis", "jumat", "rabu", "selasa", "senin", "sabtu", "minggu"],
+    "partialFillWhenLowQuota": true,
+    "allowAutoCorrectOverwrite": true,
+    "maxAutoCorrect": 1,
+    "simulateTyping": true,
+    "markReadBeforeReply": true,
+    "readDelayMs": [300, 600],
+    "jitterMs": [1200, 2200],
+    "correctJitterMs": [1100, 1900],
+    "maxMessageAgeSeconds": 120,
+    "postSendWatchSeconds": 15,
+    "dedupeSessionCooldownMinutes": 30,
+    "beepsOnAction": true
+  }
+}

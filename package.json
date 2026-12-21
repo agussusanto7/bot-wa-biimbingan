@@ -1,0 +1,21 @@
+{
+  "name": "bot-wa-bimbingan",
+  "version": "1.0.0",
+  "description": "Real-time WhatsApp monitoring and auto-list assistant for Bimbingan TA using Baileys",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "list-groups": "node src/index.js --list-groups",
+    "test:parser": "node scripts/test-parser.js",
+    "test:replay": "node scripts/replay-chat.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.16",
+    "pino": "^9.6.0",
+    "qrcode-terminal": "^0.12.0"
+  }
+}

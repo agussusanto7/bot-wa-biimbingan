@@ -1,0 +1,161 @@
+export function cleanInvisible(text = '') {
+  return String(text)
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u2060\u200b\u200c\u200d\ufeff]/g, '')
+    .replace(/\u00a0/g, ' ');
+}
+
+export function normalizeJid(jid = '') {
+  if (!jid) return '';
+  const [userPart, domain] = String(jid).split('@');
+  if (!domain) return String(jid);
+  const cleanUser = userPart.split(':')[0];
+  return `${cleanUser}@${domain}`;
+}
+
+export function jidToPhone(jid = '') {
+  return normalizeJid(jid).split('@')[0] || '';
+}
+
+export function unwrapMessage(message) {
+  let current = message;
+  let wasEdited = false;
+
+  for (let i = 0; i < 6 && current; i++) {
+    if (current.ephemeralMessage?.message) {
+      current = current.ephemeralMessage.message;
+      continue;
+    }
+    if (current.viewOnceMessage?.message) {
+      current = current.viewOnceMessage.message;
+      continue;
+    }
+    if (current.viewOnceMessageV2?.message) {
+      current = current.viewOnceMessageV2.message;
+      continue;
+    }
+    if (current.viewOnceMessageV2Extension?.message) {
+      current = current.viewOnceMessageV2Extension.message;
+      continue;
+    }
+    if (current.documentWithCaptionMessage?.message) {
+      current = current.documentWithCaptionMessage.message;
+      continue;
+    }
+    if (current.editedMessage?.message) {
+      wasEdited = true;
+      current = current.editedMessage.message;
+      continue;
+    }
+    break;
+  }
+
+  return { content: current, wasEdited };
+}
+
+function getContextInfo(content) {
+  if (!content) return null;
+  return (
+    content.extendedTextMessage?.contextInfo ||
+    content.imageMessage?.contextInfo ||
+    content.videoMessage?.contextInfo ||
+    content.documentMessage?.contextInfo ||
+    content.buttonsResponseMessage?.contextInfo ||
+    content.listResponseMessage?.contextInfo ||
+    null
+  );
+}
+
+function extractTextFromContent(content) {
+  if (!content) return '';
+  if (typeof content.conversation === 'string') return content.conversation;
+  if (typeof content.extendedTextMessage?.text === 'string') return content.extendedTextMessage.text;
+  if (typeof content.imageMessage?.caption === 'string') return content.imageMessage.caption;
+  if (typeof content.videoMessage?.caption === 'string') return content.videoMessage.caption;
+  if (typeof content.documentMessage?.caption === 'string') return content.documentMessage.caption;
+  if (typeof content.pollCreationMessage?.name === 'string') {
+    const options = (content.pollCreationMessage.options || [])
+      .map((o) => o.optionName)
+      .filter(Boolean)
+      .join(' | ');
+    return `Poll: ${content.pollCreationMessage.name}${options ? ` [${options}]` : ''}`;
+  }
+  if (typeof content.pollCreationMessageV3?.name === 'string') {
+    const options = (content.pollCreationMessageV3.options || [])
+      .map((o) => o.optionName)
+      .filter(Boolean)
+      .join(' | ');
+    return `Poll: ${content.pollCreationMessageV3.name}${options ? ` [${options}]` : ''}`;
+  }
+  return '';
+}
+
+function toTimestampMs(rawTs) {
+  if (!rawTs) return Date.now();
+  if (typeof rawTs === 'number') return rawTs < 1e12 ? rawTs * 1000 : rawTs;
+  if (typeof rawTs === 'bigint') {
+    const num = Number(rawTs);
+    return num < 1e12 ? num * 1000 : num;
+  }
+  if (typeof rawTs === 'object' && typeof rawTs.toNumber === 'function') {
+    const num = rawTs.toNumber();
+    return num < 1e12 ? num * 1000 : num;
+  }
+  const num = Number(rawTs);
+  if (Number.isFinite(num) && num > 0) {
+    return num < 1e12 ? num * 1000 : num;
+  }
+  return Date.now();
+}
+
+export function extractMessageInfo(msg) {
+  if (!msg?.key) return null;
+
+  const { content, wasEdited } = unwrapMessage(msg.message);
+  const protocolMsg = content?.protocolMessage;
+
+  // Type 0 = REVOKE (delete for everyone), Type 14 = MESSAGE_EDIT
+  const isRevoke = protocolMsg?.type === 0;
+  const isEditProtocol = protocolMsg?.type === 14;
+  const targetContent = isEditProtocol
+    ? unwrapMessage(protocolMsg?.editedMessage).content
+    : content;
+
+  const rawText = extractTextFromContent(targetContent);
+  const text = cleanInvisible(rawText).trim();
+  const contextInfo = getContextInfo(targetContent);
+  const quotedRaw = unwrapMessage(contextInfo?.quotedMessage).content;
+  const quotedText = cleanInvisible(extractTextFromContent(quotedRaw)).trim();
+
+  const isForwarded =
+    contextInfo?.isForwarded === true ||
+    Number(contextInfo?.forwardingScore || 0) > 0 ||
+    /^\[forwarded\]/i.test(text);
+
+  const isPoll = Boolean(
+    targetContent?.pollCreationMessage || targetContent?.pollCreationMessageV3
+  );
+  const isReaction = Boolean(targetContent?.reactionMessage);
+
+  return {
+    id: msg.key.id || '',
+    remoteJid: normalizeJid(msg.key.remoteJid || ''),
+    fromMe: Boolean(msg.key.fromMe),
+    participant: normalizeJid(msg.key.participant || msg.participant || msg.key.remoteJid || ''),
+    pushName: msg.pushName || '',
+    timestampMs: toTimestampMs(msg.messageTimestamp),
+    text,
+    isForwarded,
+    isPoll,
+    isReaction,
+    isRevoke,
+    revokedId: isRevoke ? protocolMsg?.key?.id || '' : '',
+    isEdit: wasEdited || isEditProtocol,
+    editedTargetId: isEditProtocol ? protocolMsg?.key?.id || '' : '',
+    quotedText,
+    quotedParticipant: normalizeJid(contextInfo?.participant || ''),
+    quotedId: contextInfo?.stanzaId || '',
+    mentionedJids: (contextInfo?.mentionedJid || []).map(normalizeJid),
+    raw: msg,
+  };
+}
