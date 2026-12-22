@@ -752,6 +752,121 @@ try {
     assert.match(replies.at(-1).text, /Boby/);
   });
 
+  // === 8. Vision pada gambar yang di-reply, !aktifkan-grup dinamis, & isolasi memori grup non-infoo ===
+  await runTest('10. WaAgent sees quoted images (Vision), supports !aktifkan-grup, and isolates non-infoo groups', async () => {
+    const replies = [];
+    const aiRequests = [];
+    const dynamicOps = [];
+    const gm = new GroupMemory({ baseDir: path.join(tmpRoot, 'gm-vis-test') });
+    gm.saveProfile({
+      groupName: 'infoo',
+      description: 'RAHASIA_GRUP_INFOO_ONLY',
+      members: [{ name: 'Boby', nicknames: ['Bob'], note: 'anak infoo' }],
+    });
+
+    const agent = new WaAgent({
+      config: {
+        assistant: {
+          enabled: true,
+          dryRun: false,
+          ownerDmJid: '6280000000001@s.whatsapp.net',
+          replyCooldownSeconds: 0,
+          showModelFooter: false,
+        },
+      },
+      geminiRouter: {
+        isConfigured: () => true,
+        getStatusSummary: () => [],
+        generate: async (req) => {
+          aiRequests.push(req);
+          return { text: 'Kelihatan jelas gambarnya!', modelId: 'gemini-3.5-flash-lite', latencyMs: 60 };
+        },
+      },
+      scheduleManager: scheduleMgr,
+      reminderStore: new ReminderStore({ filePath: path.join(tmpRoot, 'rem-vis.json') }),
+      groupMemory: gm,
+      onDynamicGroupChange: (op, jid) => dynamicOps.push({ op, jid }),
+      downloadMedia: async () => Buffer.from('fake-jpeg-bytes'),
+      sendMessage: async (jid, text) => {
+        replies.push({ jid, text });
+        return { key: { id: `v-${replies.length}` } };
+      },
+      isSentByBot: () => false,
+    });
+
+    agent.configureIdentity({
+      botJids: ['6280000000002@s.whatsapp.net'],
+      ownerDmJid: '6280000000001@s.whatsapp.net',
+      ownerJids: ['6280000000001@s.whatsapp.net', '6280000000002@s.whatsapp.net'],
+      infoGroupJid: 'infoo@g.us',
+      allowedGroupJids: ['infoo@g.us'],
+      blockedGroupJids: ['bimbingan-prod@g.us'],
+    });
+
+    // (a) !aktifkan-grup di grup Bimbingan TA (blocked) -> WAJIB ditolak!
+    const blockedEnable = await agent.handleMessage({
+      id: 'v-block',
+      remoteJid: 'bimbingan-prod@g.us',
+      fromMe: false,
+      participant: '6280000000001@s.whatsapp.net',
+      text: '!aktifkan-grup',
+      mentionedJids: [],
+    });
+    assert.equal(blockedEnable, false);
+    assert.equal(dynamicOps.length, 0);
+
+    // (b) !aktifkan-grup oleh owner di grup baru "ronaldo-goat@g.us" -> berhasil diaktifkan!
+    await agent.handleMessage({
+      id: 'v-enable',
+      remoteJid: 'ronaldo-goat@g.us',
+      fromMe: false,
+      participant: '6280000000001@s.whatsapp.net',
+      pushName: 'Owner',
+      text: '!aktifkan-grup',
+      mentionedJids: [],
+    });
+    assert.equal(dynamicOps.length, 1);
+    assert.equal(dynamicOps[0].jid, 'ronaldo-goat@g.us');
+
+    // (c) Reply pesan bergambar + teks orang lain sambil @tag bot -> gambar diunduh (inlineData) & memori infoo TIDAK bocor ke Ronaldo Goat!
+    await agent.handleMessage({
+      id: 'v-img',
+      remoteJid: 'ronaldo-goat@g.us',
+      fromMe: false,
+      participant: '6280000000001@s.whatsapp.net',
+      pushName: 'Owner',
+      text: '@6280000000002 ini gambar apa rek?',
+      quotedText: 'caption foto dari Valen',
+      hasQuotedImage: true,
+      quotedImageMimeType: 'image/jpeg',
+      quotedRawMsg: { key: { id: 'q1', remoteJid: 'ronaldo-goat@g.us' }, message: { imageMessage: {} } },
+      mentionedJids: ['6280000000002@s.whatsapp.net'],
+    });
+    assert.equal(aiRequests.length, 1);
+    const parts = aiRequests[0].contents[0].parts;
+    assert.equal(parts.length, 2);
+    assert.equal(parts[1].inlineData.mimeType, 'image/jpeg');
+    assert.match(parts[0].text, /caption foto dari Valen/);
+    assert.doesNotMatch(aiRequests[0].systemInstruction, /RAHASIA_GRUP_INFOO_ONLY/);
+
+    // (d) Reply stiker WA orang lain sambil @tag bot -> stiker WebP diunduh & dikirim ke Vision!
+    await agent.handleMessage({
+      id: 'v-sticker',
+      remoteJid: 'ronaldo-goat@g.us',
+      fromMe: false,
+      participant: '6280000000001@s.whatsapp.net',
+      pushName: 'Owner',
+      text: '@6280000000002 stiker opo iki rek?',
+      hasQuotedSticker: true,
+      quotedStickerMimeType: 'image/webp',
+      quotedRawMsg: { key: { id: 'q2', remoteJid: 'ronaldo-goat@g.us' }, message: { stickerMessage: {} } },
+      mentionedJids: ['6280000000002@s.whatsapp.net'],
+    });
+    assert.equal(aiRequests.length, 2);
+    assert.equal(aiRequests[1].contents[0].parts[1].inlineData.mimeType, 'image/webp');
+    assert.match(aiRequests[1].contents[0].parts[0].text, /STIKER WA/);
+  });
+
   console.log(`\nALL ${passed} AGENT & SCHEDULE TESTS PASSED!`);
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });

@@ -142,6 +142,26 @@ export function extractMessageInfo(msg) {
   const isReaction = Boolean(targetContent?.reactionMessage);
   const docMsg = targetContent?.documentMessage || null;
   const hasDocument = Boolean(docMsg);
+  const imgMsg = targetContent?.imageMessage || null;
+  const hasImage = Boolean(imgMsg);
+  const stickerMsg = targetContent?.stickerMessage || null;
+  const hasSticker = Boolean(stickerMsg);
+  const quotedImgMsg = quotedRaw?.imageMessage || null;
+  const hasQuotedImage = Boolean(quotedImgMsg);
+  const quotedStickerMsg = quotedRaw?.stickerMessage || null;
+  const hasQuotedSticker = Boolean(quotedStickerMsg);
+  const quotedRawMsg =
+    quotedRaw && contextInfo?.stanzaId
+      ? {
+          key: {
+            remoteJid: msg.key.remoteJid,
+            id: contextInfo.stanzaId,
+            participant: contextInfo.participant,
+            fromMe: false,
+          },
+          message: quotedRaw,
+        }
+      : null;
 
   const senderPn = normalizeJid(msg.key.senderPn || msg.key.participantPn || '');
   const senderLid = normalizeJid(msg.key.senderLid || msg.key.participantLid || '');
@@ -170,6 +190,17 @@ export function extractMessageInfo(msg) {
     hasDocument,
     documentFileName: docMsg?.fileName || '',
     documentMimeType: docMsg?.mimetype || '',
+    hasImage,
+    imageMimeType: imgMsg?.mimetype || '',
+    hasSticker,
+    stickerMimeType: stickerMsg?.mimetype || 'image/webp',
+    stickerIsAnimated: Boolean(stickerMsg?.isAnimated),
+    hasQuotedImage,
+    quotedImageMimeType: quotedImgMsg?.mimetype || '',
+    hasQuotedSticker,
+    quotedStickerMimeType: quotedStickerMsg?.mimetype || 'image/webp',
+    quotedStickerIsAnimated: Boolean(quotedStickerMsg?.isAnimated),
+    quotedRawMsg,
     quotedText,
     quotedParticipant: normalizeJid(contextInfo?.participant || ''),
     quotedId: contextInfo?.stanzaId || '',

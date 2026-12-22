@@ -289,6 +289,38 @@ async function main() {
   }
 
   const usageLogger = new UsageLogger();
+  const dynamicGroupsPath = path.resolve(process.cwd(), 'data', 'dynamic-groups.json');
+  function loadDynamicGroups() {
+    try {
+      if (fs.existsSync(dynamicGroupsPath)) {
+        const parsed = JSON.parse(fs.readFileSync(dynamicGroupsPath, 'utf-8'));
+        if (Array.isArray(parsed?.allowedJids)) {
+          return parsed.allowedJids.map(normalizeJid).filter(Boolean);
+        }
+      }
+    } catch {
+      // abaikan
+    }
+    return [];
+  }
+  function saveDynamicGroup(op, jid) {
+    const set = new Set(loadDynamicGroups());
+    const norm = normalizeJid(jid);
+    if (!norm) return;
+    if (op === 'add') set.add(norm);
+    else set.delete(norm);
+    try {
+      const dir = path.dirname(dynamicGroupsPath);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        dynamicGroupsPath,
+        JSON.stringify({ allowedJids: Array.from(set), updatedAt: new Date().toISOString() }, null, 2),
+        'utf-8'
+      );
+    } catch {
+      // abaikan
+    }
+  }
 
   const waAgent = new WaAgent({
     config,
@@ -298,6 +330,7 @@ async function main() {
     groupMemory,
     sessionStore,
     usageLogger,
+    onDynamicGroupChange: saveDynamicGroup,
     resolveChatName: (jid) => groupDirectory.get(normalizeJid(jid))?.subject || '',
     resolveSenderPhone: (remoteJid, info) => {
       const grp = groupDirectory.get(normalizeJid(remoteJid));
@@ -422,6 +455,9 @@ async function main() {
             });
           }
         }
+        for (const dynJid of loadDynamicGroups()) {
+          resolvedAllowedJids.push(dynJid);
+        }
 
         const botJids = [sock.user?.id, sock.user?.lid].filter(Boolean);
         const baseOwnerJids = [
@@ -471,11 +507,13 @@ async function main() {
             .map((j) => j.split('@')[0])
         );
 
+        const testGroup = matchGroupFromList(allGroups, config.groups?.TEST);
         waAgent.configureIdentity({
           botJids,
           ownerDmJid,
           ownerJids,
           infoGroupJid,
+          testGroupJid: testGroup?.id ? normalizeJid(testGroup.id) : '',
           allowedGroupJids: resolvedAllowedJids,
           blockedGroupJids: blockedList,
         });

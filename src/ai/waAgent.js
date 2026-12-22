@@ -13,6 +13,7 @@ const GROUP_COMMANDS = [
 const OWNER_COMMANDS = [
   ...GROUP_COMMANDS,
   'bimbingan', 'update-uas', 'update-uts', 'watch-url', 'log',
+  'aktifkan-grup', 'matikan-grup',
 ];
 
 function extractCommand(text = '', allowedCommands = GROUP_COMMANDS) {
@@ -61,6 +62,7 @@ export class WaAgent {
     usageLogger = null,
     resolveChatName = null,
     resolveSenderPhone = null,
+    onDynamicGroupChange = null,
     sendMessage,
     sendDocument,
     sendPresence,
@@ -76,6 +78,7 @@ export class WaAgent {
     this.usageLogger = usageLogger;
     this.resolveChatName = resolveChatName || (() => '');
     this.resolveSenderPhone = resolveSenderPhone || (() => '');
+    this.onDynamicGroupChange = onDynamicGroupChange || (() => {});
     this.sendMessage = sendMessage;
     this.sendDocument = sendDocument;
     this.sendPresence = sendPresence || (async () => {});
@@ -89,6 +92,7 @@ export class WaAgent {
     this.ownerJids = new Set(); // Semua JID/LID owner (mis. 280 & 5559)
     this.ownerPhones = new Set();
     this.infoGroupJid = normalizeJid(config.assistant?.infoGroup?.jid || '');
+    this.testGroupJid = '';
     this.allowedGroupJids = new Set();
     this.blockedGroupJids = new Set();
 
@@ -112,6 +116,7 @@ export class WaAgent {
     ownerDmJid = '',
     ownerJids = [],
     infoGroupJid = '',
+    testGroupJid = '',
     allowedGroupJids = [],
     blockedGroupJids = [],
   }) {
@@ -138,6 +143,7 @@ export class WaAgent {
       this.registerOwnerIdentity(oj);
     }
     if (infoGroupJid) this.infoGroupJid = normalizeJid(infoGroupJid);
+    if (testGroupJid) this.testGroupJid = normalizeJid(testGroupJid);
 
     this.allowedGroupJids = new Set(allowedGroupJids.map(normalizeJid).filter(Boolean));
     this.blockedGroupJids = new Set(blockedGroupJids.map(normalizeJid).filter(Boolean));
@@ -404,13 +410,13 @@ export class WaAgent {
       }
 
       // Pesan masuk dari nomor utama Anda (280) ke bot (5559):
-      // Boleh perintah '!'/'/', PDF jadwal, reply, ATAU chat bebas natural langsung!
+      // Boleh perintah '!'/'/', PDF jadwal, gambar, reply, ATAU chat bebas natural langsung!
       if (startsWithAnyCommand(text, OWNER_COMMANDS)) return true;
       if (isPdfDoc && this.looksLikeScheduleUpload(info)) return true;
-      if (this.config.assistant?.allowNaturalChatInOwnerDm !== false && text.length > 0) {
+      if (this.config.assistant?.allowNaturalChatInOwnerDm !== false && (text.length > 0 || info.hasImage)) {
         return true;
       }
-      if (this.isReplyingToBot(info) && text.length > 0) return true;
+      if (this.isReplyingToBot(info) && (text.length > 0 || info.hasImage)) return true;
       return false;
     }
 
@@ -479,6 +485,32 @@ export class WaAgent {
   async handleMessage(info) {
     if (!this.config.assistant?.enabled) return false;
     if (!info || info.isReaction || info.isRevoke) return false;
+
+    // 0) Izinkan owner (280/5559) menjalankan !aktifkan-grup / !matikan-grup di grup mana pun (KECUALI grup bimbingan!)
+    const rawCmdCheck = extractCommand((info.text || '').trim(), ['aktifkan-grup', 'matikan-grup']);
+    if (
+      rawCmdCheck &&
+      info.remoteJid.endsWith('@g.us') &&
+      !this.blockedGroupJids.has(normalizeJid(info.remoteJid)) &&
+      this.isOwnerMessage(info) &&
+      !this.isSentByBot(info.id)
+    ) {
+      const targetJid = normalizeJid(info.remoteJid);
+      if (rawCmdCheck.cmd === 'aktifkan-grup') {
+        this.allowedGroupJids.add(targetJid);
+        this.onDynamicGroupChange('add', targetJid);
+        const msg = '✅ Grup ini sudah diaktifkan! Bot Asisten *Agus Siuuuu* 🐐⚽ siap diajak ngobrol di sini — ketik `!help` untuk melihat semua fitur.';
+        await this.replyWithTyping(targetJid, msg, info.raw);
+        this.recordUsage(info, 'owner_group_admin', { action: 'CMD:!aktifkan-grup', replyText: msg });
+      } else {
+        this.allowedGroupJids.delete(targetJid);
+        this.onDynamicGroupChange('remove', targetJid);
+        const msg = '🔇 Bot dinonaktifkan di grup ini.';
+        await this.replyWithTyping(targetJid, msg, info.raw);
+        this.recordUsage(info, 'owner_group_admin', { action: 'CMD:!matikan-grup', replyText: msg });
+      }
+      return true;
+    }
 
     const scope = this.resolveScope(info);
     if (!scope) {
@@ -628,6 +660,7 @@ export class WaAgent {
       lines.push('*Khusus Owner (Pribadi)*');
       lines.push('`!bimbingan` — Cek status sesi bimbingan Bu Nurhay terakhir');
       lines.push('`!log` 5 — Lihat jejak pemakai bot terakhir (juga tersimpan di `logs/log.txt`)');
+      lines.push('`!aktifkan-grup` / `!matikan-grup` — Aktifkan atau nonaktifkan bot di grup tempat perintah dikirim');
       lines.push('`!update-uas` / `!update-uts` — Kirim bersama PDF jadwal untuk parse & siarkan ke grup infoo');
       lines.push('`!watch-url` <link> — Pantau link PDF publik non-Cloudflare (mis. Google Drive)');
       if (scope === 'owner_dm') {
@@ -642,8 +675,17 @@ export class WaAgent {
     const parsedCmd = extractCommand(text, OWNER_COMMANDS);
     const low = text.toLowerCase().trim();
 
-    // Jika orang nge-@tag bot kosong atau sekadar nyapa/tanya fitur di grup -> langsung arahkan ke !help!
-    if (!parsedCmd && scope === 'public_group' && this.isMentioningBot(info) && isSimpleGreetingOrMenuTrigger(text)) {
+    // Jika orang nge-@tag bot kosong atau sekadar nyapa/tanya fitur di grup (TANPA gambar/stiker & TANPA me-reply pesan lain) -> langsung arahkan ke !help!
+    const hasMediaOrQuotedContext = Boolean(
+      info.hasImage || info.hasQuotedImage || info.hasSticker || info.hasQuotedSticker || info.quotedText
+    );
+    if (
+      !parsedCmd &&
+      !hasMediaOrQuotedContext &&
+      scope === 'public_group' &&
+      this.isMentioningBot(info) &&
+      isSimpleGreetingOrMenuTrigger(text)
+    ) {
       const sender = info.pushName || 'rek';
       const greetMsg = `Halo *${sender}*! 🐐 Bot Asisten *Agus Siuuuu* ⚽ siap bantu cek jadwal UTS/UAS, ruangan MK, arsip grup, pengingat, sampai tanya-jawab AI.\n\nKetik *!help* (atau */help*) untuk melihat semua daftar fitur yang tersedia, atau langsung *@tag* beserta pertanyaanmu!`;
       await this.replyWithTyping(info.remoteJid, greetMsg, info.raw);
@@ -1130,9 +1172,15 @@ export class WaAgent {
       }
     }
 
-    // Memori & vibe grup "infoo" — fakta kuliah hanya disuntikkan saat benar-benar tanya soal kuliah/kampus!
+    // Memori & vibe grup "infoo" — HANYA disuntikkan di grup infoo, grup testing (bot wa), dan DM owner
+    // (grup lain seperti Ronaldo Goat punya konteks obrolan sendiri agar tidak nyampur dengan anak-anak infoo!)
+    const useInfooMemory =
+      this.isOwnerScope(scope) ||
+      (this.infoGroupJid && normalizeJid(info.remoteJid) === this.infoGroupJid) ||
+      (this.testGroupJid && normalizeJid(info.remoteJid) === this.testGroupJid);
+
     let groupMemoryBlock = '';
-    if (this.groupMemory) {
+    if (this.groupMemory && useInfooMemory) {
       const personaBlock = this.groupMemory.buildPersonaBlock({
         includeCampusFacts: isAcademicQuery,
       });
@@ -1177,18 +1225,80 @@ export class WaAgent {
     const userPrompt = [
       historyText ? `[Konteks percakapan terakhir di chat ini]\n${historyText}\n` : '',
       info.quotedText ? `[Pesan yang di-reply]\n${info.quotedText}\n` : '',
+      info.hasQuotedImage ? '[User sedang me-reply sebuah GAMBAR — perhatikan gambar terlampir!]\n' : '',
+      info.hasQuotedSticker ? '[User sedang me-reply sebuah STIKER WA — perhatikan gambar stiker terlampir dan tanggapi dengan seru/nyambung!]\n' : '',
+      info.hasImage ? '[User melampirkan GAMBAR langsung bersama pesannya — perhatikan gambar terlampir!]\n' : '',
+      info.hasSticker ? '[User mengirim STIKER WA — perhatikan gambar stiker terlampir!]\n' : '',
       `[Pesan dari ${senderLabel}]\n${cleanQuery}`,
     ]
       .filter(Boolean)
       .join('\n');
 
-    const aiRes = await this.geminiRouter.generate({
-      task: 'chat',
-      systemInstruction,
-      prompt: userPrompt,
-      temperature: 0.35,
-      maxOutputTokens: 1536,
-    });
+    // Unduh gambar atau stiker jika pesan mengandung media langsung ATAU me-reply gambar/stiker (Vision Multimodal!)
+    const parts = [{ text: userPrompt }];
+    let attachedMediaKind = null;
+    const hasVisualMedia = Boolean(
+      info.hasImage || info.hasQuotedImage || info.hasSticker || info.hasQuotedSticker
+    );
+    if (this.downloadMedia && hasVisualMedia) {
+      try {
+        const isDirect = Boolean(info.hasImage || info.hasSticker);
+        const mediaTarget = isDirect ? info.raw : info.quotedRawMsg;
+        const isSticker = Boolean(info.hasSticker || (!info.hasImage && info.hasQuotedSticker));
+        const mime = info.hasImage
+          ? info.imageMimeType || 'image/jpeg'
+          : info.hasSticker
+            ? info.stickerMimeType || 'image/webp'
+            : info.hasQuotedImage
+              ? info.quotedImageMimeType || 'image/jpeg'
+              : info.quotedStickerMimeType || 'image/webp';
+
+        if (mediaTarget) {
+          const mediaBuf = await this.downloadMedia(mediaTarget);
+          if (Buffer.isBuffer(mediaBuf) && mediaBuf.length > 0 && mediaBuf.length <= 8 * 1024 * 1024) {
+            parts.push({
+              inlineData: {
+                mimeType: mime.split(';')[0].trim() || (isSticker ? 'image/webp' : 'image/jpeg'),
+                data: mediaBuf.toString('base64'),
+              },
+            });
+            attachedMediaKind = isSticker ? 'sticker' : 'image';
+          }
+        }
+      } catch (err) {
+        logger.warn('Gagal mengunduh gambar/stiker untuk Vision AI (lanjut teks saja)', {
+          err: err.message,
+        });
+      }
+    }
+
+    let aiRes;
+    try {
+      aiRes = await this.geminiRouter.generate({
+        task: 'chat',
+        systemInstruction,
+        contents: [{ role: 'user', parts }],
+        temperature: 0.35,
+        maxOutputTokens: 1536,
+      });
+    } catch (err) {
+      // Fallback aman bila stiker animasi WebP ditolak decoder Vision -> ulangi tanpa lampiran biner
+      if (attachedMediaKind === 'sticker') {
+        logger.warn('Stiker (kemungkinan animasi) gagal dibaca Vision, fallback ke teks saja', {
+          err: err.message,
+        });
+        attachedMediaKind = null;
+        aiRes = await this.geminiRouter.generate({
+          task: 'chat',
+          systemInstruction,
+          prompt: `${userPrompt}\n(Catatan: stiker ini berformat animasi gerak sehingga gambarnya tidak bisa dibaca penuh oleh server AI — beri tahu user dengan santai.)`,
+          temperature: 0.35,
+          maxOutputTokens: 1536,
+        });
+      } else {
+        throw err;
+      }
+    }
 
     logger.info('AI Agent membalas', {
       remoteJid: info.remoteJid,
@@ -1196,6 +1306,7 @@ export class WaAgent {
       modelId: aiRes.modelId,
       latencyMs: aiRes.latencyMs,
       attemptedCount: aiRes.attemptedCount,
+      media: attachedMediaKind,
     });
 
     const { footerText, mentions } = this.buildReplyFooter(aiRes.modelId);
@@ -1205,7 +1316,7 @@ export class WaAgent {
         : '';
     await this.replyWithTyping(info.remoteJid, `${aiRes.text}${helpTip}${footerText}`, info.raw, mentions);
     this.recordUsage(info, scope, {
-      action: 'AI_CHAT',
+      action: attachedMediaKind ? `AI_VISION:${attachedMediaKind}` : 'AI_CHAT',
       modelId: aiRes.modelId,
       latencyMs: aiRes.latencyMs,
       replyText: aiRes.text,
