@@ -62,7 +62,9 @@ function getContextInfo(content) {
   return (
     content.extendedTextMessage?.contextInfo ||
     content.imageMessage?.contextInfo ||
+    content.stickerMessage?.contextInfo ||
     content.videoMessage?.contextInfo ||
+    content.audioMessage?.contextInfo ||
     content.documentMessage?.contextInfo ||
     content.buttonsResponseMessage?.contextInfo ||
     content.listResponseMessage?.contextInfo ||

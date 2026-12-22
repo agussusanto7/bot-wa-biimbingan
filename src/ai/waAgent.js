@@ -477,11 +477,12 @@ export class WaAgent {
 
       // Teman lain (atau nomor utama 280) di grup whitelist:
       // 1) @tag bot -> jawab
-      // 2) Reply pesan bot -> jawab HANYA jika TIDAK sedang men-@tag orang lain (mis. "@Tito")!
+      // 2) Reply pesan bot (teks, gambar, MAUPUN stiker polos!) -> jawab HANYA jika TIDAK sedang men-@tag orang lain!
       // 3) Perintah eksplisit (!help, /help, !cari, dll.) -> jawab
       // Chat biasa lainnya -> DIAM!
+      const hasContent = text.length > 0 || info.hasImage || info.hasSticker;
       if (this.isMentioningBot(info)) return true;
-      if (this.isReplyingToBot(info) && !this.isMentioningSomeoneElseOnly(info) && text.length > 0) {
+      if (this.isReplyingToBot(info) && !this.isMentioningSomeoneElseOnly(info) && hasContent) {
         return true;
       }
       if (startsWithAnyCommand(text, GROUP_COMMANDS)) return true;
@@ -1129,7 +1130,15 @@ export class WaAgent {
       );
 
     if (!cleanQuery) {
-      cleanQuery = 'Halo, ada yang bisa saya bantu?';
+      if (info.hasSticker) {
+        cleanQuery =
+          'User membalas pesanmu hanya dengan stiker ini (tanpa teks). Baca teks/ekspresi di dalam gambar stiker lalu balas balik dengan lucu, santai, dan nyambung dengan pesan yang sedang di-reply!';
+      } else if (info.hasImage) {
+        cleanQuery =
+          'User mengirim/membalas dengan gambar ini (tanpa teks). Lihat isi gambar dan tanggapi dengan santai, seru, dan nyambung!';
+      } else {
+        cleanQuery = 'Halo, ada yang bisa saya bantu?';
+      }
     }
 
     // Cek apakah pesan mengandung instruksi reminder natural via @tag (mis. "@bot ingatkan besok jam 8...")

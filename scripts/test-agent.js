@@ -17,6 +17,7 @@ import { WaAgent } from '../src/ai/waAgent.js';
 import { GroupMemory } from '../src/services/groupMemory.js';
 import { UsageLogger } from '../src/utils/usageLogger.js';
 import { SessionStore } from '../src/engine/sessionStore.js';
+import { extractMessageInfo } from '../src/wa/messageUtils.js';
 import { parseListMessage } from '../src/engine/listParser.js';
 
 let passed = 0;
@@ -916,6 +917,40 @@ try {
       mentionedJids: ['6280000000002@s.whatsapp.net'],
     });
     assert.match(aiRequests.at(-1).systemInstruction, /ATURAN TENTANG PENCIPTA BOT/);
+
+    // (i) User me-reply pesan bot HANYA dengan STIKER polos (tanpa teks!) -> extractMessageInfo baca contextInfo stiker & bot balas melihat stikernya!
+    const rawStickerReply = {
+      key: {
+        id: 'v-sticker-reply-raw',
+        remoteJid: 'ronaldo-goat@g.us',
+        fromMe: false,
+        participant: 'raffi@s.whatsapp.net',
+      },
+      pushName: 'Raffi',
+      messageTimestamp: Math.floor(Date.now() / 1000),
+      message: {
+        stickerMessage: {
+          mimetype: 'image/webp',
+          isAnimated: false,
+          contextInfo: {
+            stanzaId: 'v-1',
+            participant: '6280000000002@s.whatsapp.net',
+            quotedMessage: { conversation: 'burung kesayangan langsung dibawa-bawa' },
+          },
+        },
+      },
+    };
+    const extractedSticker = extractMessageInfo(rawStickerReply);
+    assert.equal(extractedSticker.hasSticker, true);
+    assert.equal(extractedSticker.quotedId, 'v-1');
+    assert.match(extractedSticker.quotedText, /burung kesayangan/);
+
+    const countBefore = aiRequests.length;
+    const handledStickerReply = await agent.handleMessage(extractedSticker);
+    assert.equal(handledStickerReply, true);
+    assert.equal(aiRequests.length, countBefore + 1);
+    assert.equal(aiRequests.at(-1).contents[0].parts[1].inlineData.mimeType, 'image/webp');
+    assert.match(aiRequests.at(-1).contents[0].parts[0].text, /stiker ini \(tanpa teks\)/i);
   });
 
   console.log(`\nALL ${passed} AGENT & SCHEDULE TESTS PASSED!`);
