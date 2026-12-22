@@ -15,6 +15,7 @@ import {
 } from '../src/services/reminderStore.js';
 import { WaAgent } from '../src/ai/waAgent.js';
 import { GroupMemory } from '../src/services/groupMemory.js';
+import { UsageLogger } from '../src/utils/usageLogger.js';
 import { SessionStore } from '../src/engine/sessionStore.js';
 import { parseListMessage } from '../src/engine/listParser.js';
 
@@ -576,6 +577,9 @@ try {
       { ownerDisplayName: 'Agus' }
     );
 
+    const usageLogFile = path.join(tmpRoot, 'log.txt');
+    const usageLogger = new UsageLogger(usageLogFile);
+
     const agent = new WaAgent({
       config: {
         assistant: {
@@ -595,6 +599,9 @@ try {
       scheduleManager: scheduleMgr,
       reminderStore: new ReminderStore({ filePath: path.join(tmpRoot, 'rem-cmd.json') }),
       groupMemory: gm,
+      usageLogger,
+      resolveChatName: (jid) => (jid === 'infoo@g.us' ? 'infoo' : ''),
+      resolveSenderPhone: () => '6281234567890@s.whatsapp.net',
       sendMessage: async (jid, text) => {
         replies.push({ jid, text });
         return { key: { id: `r-${replies.length}` } };
@@ -711,6 +718,38 @@ try {
       });
       assert.match(replies.at(-1).text, expectedRe);
     }
+
+    // (h) Verifikasi jejak digital tersimpan di log.txt & perintah !log hanya untuk owner!
+    assert.equal(fs.existsSync(usageLogFile), true);
+    const logContent = fs.readFileSync(usageLogFile, 'utf-8');
+    assert.match(logContent, /Chat\s*:\s*infoo/);
+    assert.match(logContent, /User\s*:\s*Boby \| Nomor: 6281234567890/);
+    assert.match(logContent, /Aksi\s*:\s*CMD:!cari/);
+
+    // !log di grup infoo (di-tag) -> ditolak demi privasi
+    await agent.handleMessage({
+      id: 'm12',
+      remoteJid: 'infoo@g.us',
+      fromMe: false,
+      participant: 'boby@s.whatsapp.net',
+      pushName: 'Boby',
+      text: '@6280000000002 !log',
+      mentionedJids: ['6280000000002@s.whatsapp.net'],
+    });
+    assert.match(replies.at(-1).text, /bersifat pribadi/i);
+
+    // !log di DM owner -> tampilkan jejak pemakai bot terakhir!
+    await agent.handleMessage({
+      id: 'm13',
+      remoteJid: '6280000000001@s.whatsapp.net',
+      fromMe: false,
+      participant: '6280000000001@s.whatsapp.net',
+      pushName: 'Owner',
+      text: '!log 3',
+      mentionedJids: [],
+    });
+    assert.match(replies.at(-1).text, /Jejak Pemakai Bot Terakhir/);
+    assert.match(replies.at(-1).text, /Boby/);
   });
 
   console.log(`\nALL ${passed} AGENT & SCHEDULE TESTS PASSED!`);

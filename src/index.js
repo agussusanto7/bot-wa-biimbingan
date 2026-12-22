@@ -20,6 +20,7 @@ import { ScheduleManager } from './services/scheduleManager.js';
 import { ReminderStore } from './services/reminderStore.js';
 import { GroupMemory } from './services/groupMemory.js';
 import { WaAgent } from './ai/waAgent.js';
+import { UsageLogger } from './utils/usageLogger.js';
 import { logger, beep } from './utils/logger.js';
 
 loadEnv();
@@ -115,6 +116,7 @@ async function main() {
   }
 
   let participantMap = new Map();
+  let groupDirectory = new Map(); // Map<groupJid, { subject, participantsByJid }>
   let trustedEditorJids = new Set();
   let trustedEditorPhones = new Set();
   let backgroundStarted = false;
@@ -286,6 +288,8 @@ async function main() {
     logger.info('Memori grup "infoo" dimuat', memStats);
   }
 
+  const usageLogger = new UsageLogger();
+
   const waAgent = new WaAgent({
     config,
     geminiRouter,
@@ -293,6 +297,16 @@ async function main() {
     reminderStore,
     groupMemory,
     sessionStore,
+    usageLogger,
+    resolveChatName: (jid) => groupDirectory.get(normalizeJid(jid))?.subject || '',
+    resolveSenderPhone: (remoteJid, info) => {
+      const grp = groupDirectory.get(normalizeJid(remoteJid));
+      if (!grp) return '';
+      const p =
+        grp.participantsByJid.get(normalizeJid(info.participant || '')) ||
+        grp.participantsByJid.get(normalizeJid(info.senderLid || ''));
+      return p?.phoneNumber || (p?.id?.endsWith('@s.whatsapp.net') ? p.id : '');
+    },
     sendMessage: async (jid, text, quotedRaw, mentions) => sendTrackedText(jid, text, quotedRaw, mentions),
     sendDocument: async (jid, docOpts) => sendTrackedDocument(jid, docOpts),
     sendPresence: async (jid, presence) => {
@@ -324,8 +338,13 @@ async function main() {
       activeSock = sock;
 
       const allGroups = await listAllGroups(sock);
+      groupDirectory = new Map();
       for (const g of allGroups) {
         cacheGroupMetadata(g);
+        groupDirectory.set(normalizeJid(g.id), {
+          subject: g.subject || '',
+          participantsByJid: buildParticipantMap(g),
+        });
       }
 
       if (LIST_GROUPS_ONLY) {
