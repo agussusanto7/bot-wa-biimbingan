@@ -479,7 +479,113 @@ assert.ok(presenceLog.indexOf('paused') < presenceLog.indexOf('send'));
 assert.ok(presenceLog.includes('send'));
 console.log('PASS  21. AutoLister simulates markRead + composing -> paused -> send');
 
+// 22. Opsi 2 (Gabungan Pintar): lindungi penghapusan sengaja & optOutMembers
+const ownerNotifs = [];
+const sentOpt2 = [];
+const opt2Lister = new AutoLister({
+  config: {
+    dryRun: false,
+    team,
+    rules: {
+      ...rules,
+      jitterMs: [20, 30],
+      correctJitterMs: [20, 30],
+      allowAutoCorrectOverwrite: true,
+      maxAutoCorrect: 1,
+      overwriteWindowSeconds: 30,
+      onlyAutoCorrectWhenAllAddedMissing: true,
+      postSendWatchSeconds: 10,
+      beepsOnAction: false,
+    },
+  },
+  sessionStore: store,
+  sendText: async (text) => {
+    sentOpt2.push(text);
+    return { key: { id: `opt2-${sentOpt2.length}` } };
+  },
+  onNotifyOwner: async (msg) => {
+    ownerNotifs.push(msg);
+  },
+});
+
+// 22a. Partial removal (Vinito dihapus, Agus & Richa masih ada) -> dianggap hapus sengaja, TIDAK ditambah ulang!
+store.openSession({ msgId: 'open-22a', parsed: parseListMessage(openMsg), timestampMs: Date.now(), senderJid: 'dosen@s.whatsapp.net' });
+opt2Lister.scheduleAttempt();
+await new Promise((r) => setTimeout(r, 70));
+assert.equal(sentOpt2.length, 1);
+
+const partialEditMsg = `Assalamualaikum.\nSaya buka bimbingan hr Kamis pkl. 09.00 - 11.00 wib (kuota maks untuk 10 orang):\n\n1. Agus\n2. Richa`;
+opt2Lister.handleIncomingListUpdate({
+  msgId: 'edit-partial',
+  text: partialEditMsg,
+  parsed: parseListMessage(partialEditMsg),
+  fromSelf: false,
+  senderName: 'Mahasiswa Lain',
+});
+await new Promise((r) => setTimeout(r, 70));
+assert.equal(sentOpt2.length, 1); // Tidak boleh kirim ulang!
+assert.deepEqual(store.getActiveSession().optOutMembers, ['Vinito']);
+console.log('PASS  22a. Opsi 2 blocks auto-readd on partial removal (Vinito removed, Agus & Richa kept)');
+
+// 22b. Lewat batas waktu (> 30 detik) meski semua 3 hilang -> TIDAK ditambah ulang!
+store.openSession({ msgId: 'open-22b', parsed: parseListMessage(openMsg), timestampMs: Date.now(), senderJid: 'dosen@s.whatsapp.net' });
+opt2Lister.scheduleAttempt();
+await new Promise((r) => setTimeout(r, 70));
+assert.equal(sentOpt2.length, 2);
+store.setStatus('SUBMITTED', { submittedAt: Date.now() - 45_000 }); // simulasi 45 detik lalu
+
+const lateEditMsg = `Assalamualaikum.\nSaya buka bimbingan hr Kamis pkl. 09.00 - 11.00 wib (kuota maks untuk 10 orang):\n\n1. Syifa`;
+opt2Lister.handleIncomingListUpdate({
+  msgId: 'edit-late',
+  text: lateEditMsg,
+  parsed: parseListMessage(lateEditMsg),
+  fromSelf: false,
+  senderName: 'Syifa',
+});
+await new Promise((r) => setTimeout(r, 70));
+assert.equal(sentOpt2.length, 2); // Tidak boleh kirim ulang karena lewat 30 detik!
+console.log('PASS  22b. Opsi 2 blocks auto-readd after 30s race window expires');
+
+// 22c & 22d. Trusted editor (mis. owner 280 / Vinito) hapus Vinito di detik ke-1 -> TIDAK ditambah ulang,
+//            dan jika kemudian mahasiswa lain menimpa semua sisa (Agus & Richa) dalam <30 dtk,
+//            koreksi HANYA mengembalikan Agus & Richa (TIDAK mengembalikan Vinito yang sudah opt-out)!
+store.openSession({ msgId: 'open-22c', parsed: parseListMessage(openMsg), timestampMs: Date.now(), senderJid: 'dosen@s.whatsapp.net' });
+opt2Lister.scheduleAttempt();
+await new Promise((r) => setTimeout(r, 70));
+assert.equal(sentOpt2.length, 3);
+
+// Owner (280) hapus Vinito
+opt2Lister.handleIncomingListUpdate({
+  msgId: 'edit-owner-280',
+  text: partialEditMsg,
+  parsed: parseListMessage(partialEditMsg),
+  fromSelf: false,
+  isTrustedEditor: true,
+  senderName: 'Agus Siuuuuuu (280)',
+});
+await new Promise((r) => setTimeout(r, 70));
+assert.equal(sentOpt2.length, 3); // Tidak ditambah ulang!
+assert.deepEqual(store.getActiveSession().optOutMembers, ['Vinito']);
+
+// Simulasi status masih dalam jendela SUBMITTED lalu mahasiswa lain menimpa (menghapus Agus & Richa serentak)
+store.setStatus('SUBMITTED', { submittedAt: Date.now() - 3000 });
+opt2Lister.handleIncomingListUpdate({
+  msgId: 'race-after-optout',
+  text: lateEditMsg,
+  parsed: parseListMessage(lateEditMsg),
+  fromSelf: false,
+  isTrustedEditor: false,
+  senderName: 'Syifa',
+});
+await new Promise((r) => setTimeout(r, 90));
+assert.equal(sentOpt2.length, 4);
+assert.match(sentOpt2[3], /1\. Syifa\n2\. Agus\n3\. Richa/);
+assert.doesNotMatch(sentOpt2[3], /Vinito/);
+console.log('PASS  22c-d. Opsi 2 respects trusted editor (280/team) & never re-adds opted-out Vinito during later correction');
+
+opt2Lister.cancelPending('TEST_DONE');
+
 if (fs.existsSync(tmpState)) fs.unlinkSync(tmpState);
-passed += 4;
+passed += 7;
 
 console.log(`\nALL ${passed} TESTS PASSED!`);

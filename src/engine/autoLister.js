@@ -8,12 +8,13 @@ function randomInRange([min, max]) {
 }
 
 export class AutoLister {
-  constructor({ config, sessionStore, sendText, sendPresence, markRead }) {
+  constructor({ config, sessionStore, sendText, sendPresence, markRead, onNotifyOwner }) {
     this.config = config;
     this.sessionStore = sessionStore;
     this.sendText = sendText;
     this.sendPresence = sendPresence || (async () => {});
     this.markRead = markRead || (async () => {});
+    this.onNotifyOwner = onNotifyOwner || (async () => {});
     this.pendingTimer = null;
     this.typingTimer = null;
     this.typingRefreshTimer = null;
@@ -78,8 +79,15 @@ export class AutoLister {
     }
 
     // Evaluasi awal dulu sebelum menunggu jitter — kalau kategori tidak cocok / full, langsung skip!
+    const activeTeam = this.getActiveTeam(session);
+    if (activeTeam.length === 0) {
+      this.sessionStore.setStatus('VERIFIED');
+      logger.skip('Semua anggota tim pada sesi ini sudah opt-out/dibatalkan.');
+      return;
+    }
+
     const parsed = parseListMessage(session.latestText);
-    const preview = buildUpdatedListText(parsed, this.config.team, this.config.rules, {
+    const preview = buildUpdatedListText(parsed, activeTeam, this.config.rules, {
       hardCapQuota: session.hardCapQuota,
     });
 
@@ -160,6 +168,11 @@ export class AutoLister {
     }, totalDelayMs);
   }
 
+  getActiveTeam(session) {
+    const optedOut = new Set(session?.optOutMembers || []);
+    return (this.config.team || []).filter((m) => !optedOut.has(m.display));
+  }
+
   async executeSend(expectedSessionId, isCorrection = false) {
     this.pendingTimer = null;
     this.pendingSessionId = null;
@@ -176,9 +189,17 @@ export class AutoLister {
       return;
     }
 
+    const activeTeam = this.getActiveTeam(session);
+    if (activeTeam.length === 0) {
+      await this.stopTyping();
+      this.sessionStore.setStatus('VERIFIED');
+      logger.skip('Re-check: semua anggota tim sudah opt-out, batal kirim.');
+      return;
+    }
+
     // RE-CHECK snapshot terbaru untuk menghindari menimpa mahasiswa yang kirim selama jeda!
     const parsed = parseListMessage(session.latestText);
-    const result = buildUpdatedListText(parsed, this.config.team, this.config.rules, {
+    const result = buildUpdatedListText(parsed, activeTeam, this.config.rules, {
       hardCapQuota: session.hardCapQuota,
     });
 
@@ -249,6 +270,13 @@ export class AutoLister {
       );
       beep(this.config.rules?.beepsOnAction, 2);
 
+      void this.onNotifyOwner(
+        `✅ *${isCorrection ? 'Koreksi Auto-List' : 'Auto-List Bimbingan'} Terkirim!*\n` +
+          `• Sesi: ${result.targetSection || 'utama'}\n` +
+          `• Ditambahkan: ${result.addedMembers.join(', ')}\n` +
+          `• Sisa kuota: ${result.remainingSlotsAfter === Infinity ? 'bebas' : result.remainingSlotsAfter}`
+      ).catch(() => {});
+
       this.startPostSendWatch(session.id);
     } finally {
       await this.stopTyping();
@@ -275,22 +303,37 @@ export class AutoLister {
     parsed,
     fromSelf = false,
     isOfficialLecturer = false,
+    isTrustedEditor = false,
+    senderName = '',
     triggerMsgKey = null,
   }) {
     const session = this.sessionStore.getActiveSession();
     if (!session || session.status === 'CLOSED') return;
+
+    const trustedEdit = Boolean(fromSelf || isTrustedEditor || isOfficialLecturer);
+    const optedOut = new Set(session.optOutMembers || []);
+    const previouslyAdded = (session.addedMembers || []).filter((name) => !optedOut.has(name));
+    const presentNow = findPresentTeamMembers(parsed, this.config.team);
+    const missingNow = previouslyAdded.filter((name) => !presentNow.has(name));
 
     this.sessionStore.updateSnapshot({
       msgId,
       text,
       parsed,
       fromSelf,
-      force: isOfficialLecturer,
+      force: trustedEdit,
     });
 
     if (fromSelf) {
-      const present = findPresentTeamMembers(parsed, this.config.team);
-      if (present.size === this.config.team.length) {
+      if ((session.status === 'SUBMITTED' || session.status === 'VERIFIED') && missingNow.length > 0) {
+        this.sessionStore.addOptOutMembers(missingNow);
+        logger.info('Edit manual oleh bot/self menghapus nama dari list (dicatat opt-out, tidak ditambah ulang).', {
+          removed: missingNow,
+        });
+      }
+      const activeTeam = this.getActiveTeam(session);
+      const allActivePresent = activeTeam.every((m) => presentNow.has(m.display));
+      if (allActivePresent) {
         this.sessionStore.setStatus('VERIFIED');
       }
       return;
@@ -302,37 +345,114 @@ export class AutoLister {
       return;
     }
 
-    // Jika baru saja kirim (SUBMITTED / VERIFIED), cek apakah nama anggota tim kita hilang / ketimpa!
+    // Jika sudah kirim (SUBMITTED / VERIFIED), evaluasi dengan Opsi 2 (Gabungan Pintar):
+    // 1) Edit dari owner (280/5559), tim (Vinito/Richa), atau dosen -> selalu dianggap sengaja (opt-out)
+    // 2) Hanya auto-koreksi saat status SUBMITTED & dalam jendela waktu (default 30 detik)
+    // 3) Jika hanya sebagian nama tim yang hilang (bukan semua yang baru ditambahkan) -> dianggap hapus sengaja!
     if (session.status === 'SUBMITTED' || session.status === 'VERIFIED') {
-      const presentNow = findPresentTeamMembers(parsed, this.config.team);
-      const previouslyAdded = session.addedMembers || [];
-      const missingNow = previouslyAdded.filter((name) => !presentNow.has(name));
-
-      if (missingNow.length > 0 && !isOfficialLecturer) {
-        logger.warn('OVERWRITE TERDETEKSI! Ada nama yang hilang di pesan terbaru:', {
-          missingNow,
-          presentNow: Array.from(presentNow),
-        });
-        // Paksa update snapshot ke pesan terbaru mahasiswa yang menimpa,
-        // agar koreksi menggabungkan nama mereka (bukan kembali memakai snapshot lama kita).
-        this.sessionStore.updateSnapshot({
-          msgId,
-          text,
-          parsed,
-          fromSelf: false,
-          force: true,
-        });
-        beep(this.config.rules?.beepsOnAction, 3);
-        this.sessionStore.setStatus('OVERWRITTEN');
-
-        if (this.config.rules?.allowAutoCorrectOverwrite) {
-          this.scheduleAttempt({ isCorrection: true, triggerMsgKey });
+      if (missingNow.length === 0) {
+        if (session.status === 'SUBMITTED') {
+          this.sessionStore.setStatus('VERIFIED');
+          logger.info('Nama tim tetap aman di update list mahasiswa lain!', {
+            presentNow: Array.from(presentNow),
+          });
         }
-      } else if (missingNow.length === 0 && session.status === 'SUBMITTED') {
+        return;
+      }
+
+      const who = senderName || (isOfficialLecturer ? 'Dosen' : 'pengirim');
+
+      // Aturan 1: Pengirim adalah owner (280), anggota tim (Vinito/Richa), atau dosen
+      if (trustedEdit) {
+        this.sessionStore.addOptOutMembers(missingNow);
         this.sessionStore.setStatus('VERIFIED');
-        logger.info('Nama tim tetap aman di update list mahasiswa lain!', {
-          presentNow: Array.from(presentNow),
+        logger.info('Nama dihapus oleh owner/tim/dosen — dicatat opt-out, TIDAK ditambahkan ulang.', {
+          sender: who,
+          removed: missingNow,
         });
+        void this.onNotifyOwner(
+          `ℹ️ *Edit List Bimbingan (${who}):*\n` +
+            `• Nama dihapus: *${missingNow.join(', ')}*\n` +
+            `• Status: dicatat batal (bot tidak menambahkan ulang).`
+        ).catch(() => {});
+        return;
+      }
+
+      // Aturan 2: Sudah VERIFIED atau melewati jendela waktu race condition (default 30 detik)
+      const windowSec = this.config.rules?.overwriteWindowSeconds ?? 30;
+      const elapsedSec = session.submittedAt ? (Date.now() - session.submittedAt) / 1000 : Infinity;
+      const outsideRaceWindow = session.status === 'VERIFIED' || elapsedSec > windowSec;
+
+      if (outsideRaceWindow) {
+        this.sessionStore.updateSnapshot({ msgId, text, parsed, fromSelf: false, force: true });
+        this.sessionStore.addOptOutMembers(missingNow);
+        this.sessionStore.setStatus('VERIFIED');
+        logger.warn('Nama hilang di luar jendela race condition — dianggap hapus sengaja, TIDAK ditambah ulang.', {
+          sender: who,
+          removed: missingNow,
+          elapsedSec: Number.isFinite(elapsedSec) ? Math.round(elapsedSec) : null,
+          windowSec,
+        });
+        beep(this.config.rules?.beepsOnAction, 1);
+        void this.onNotifyOwner(
+          `ℹ️ *Perubahan List Bimbingan (Lewat Batas Pantau ${windowSec} dtk):*\n` +
+            `• Nama dihapus: *${missingNow.join(', ')}* (oleh ${who})\n` +
+            `• Bot *tidak* menambahkan ulang agar aman dari penalti batal hadir.`
+        ).catch(() => {});
+        return;
+      }
+
+      // Aturan 3: Hanya sebagian nama yang baru bot tambahkan hilang (mis. Agus & Richa masih ada, cuma Vinito hilang)
+      const requireAllMissing = this.config.rules?.onlyAutoCorrectWhenAllAddedMissing !== false;
+      const isPartialRemoval =
+        requireAllMissing && previouslyAdded.length > 1 && missingNow.length < previouslyAdded.length;
+
+      if (isPartialRemoval) {
+        const stillPresent = previouslyAdded.filter((name) => presentNow.has(name));
+        this.sessionStore.updateSnapshot({ msgId, text, parsed, fromSelf: false, force: true });
+        this.sessionStore.addOptOutMembers(missingNow);
+        this.sessionStore.setStatus('VERIFIED');
+        logger.warn('Hanya sebagian nama tim yang hilang — dianggap hapus sengaja, TIDAK ditambah ulang.', {
+          sender: who,
+          removed: missingNow,
+          stillPresent,
+        });
+        beep(this.config.rules?.beepsOnAction, 1);
+        void this.onNotifyOwner(
+          `ℹ️ *Edit Sebagian List Bimbingan:*\n` +
+            `• Nama dihapus: *${missingNow.join(', ')}* (masih ada: ${stillPresent.join(', ')})\n` +
+            `• Pengirim: ${who}\n` +
+            `• Dianggap hapus sengaja — bot *tidak* menambahkan ulang.`
+        ).catch(() => {});
+        return;
+      }
+
+      // Lolos semua 3 pengaman -> Race condition sejati dalam <= 30 detik & semua nama yang baru ditambah hilang serentak!
+      logger.warn('OVERWRITE RACE CONDITION TERDETEKSI! Semua nama yang baru ditambah hilang serentak:', {
+        sender: who,
+        missingNow,
+        elapsedSec: Math.round(elapsedSec * 10) / 10,
+      });
+      // Paksa update snapshot ke pesan terbaru mahasiswa yang menimpa,
+      // agar koreksi menggabungkan nama mereka (bukan kembali memakai snapshot lama kita).
+      this.sessionStore.updateSnapshot({
+        msgId,
+        text,
+        parsed,
+        fromSelf: false,
+        force: true,
+      });
+      beep(this.config.rules?.beepsOnAction, 3);
+      this.sessionStore.setStatus('OVERWRITTEN');
+
+      void this.onNotifyOwner(
+        `⚠️ *OVERWRITE TERDETEKSI di List Bimbingan (${Math.round(elapsedSec)} dtk setelah kirim)!*\n` +
+          `• Nama yang ketimpa: ${missingNow.join(', ')} (oleh ${who})\n` +
+          `• Auto-koreksi: ${this.config.rules?.allowAutoCorrectOverwrite ? 'dijadwalkan' : 'nonaktif'}`
+      ).catch(() => {});
+
+      if (this.config.rules?.allowAutoCorrectOverwrite) {
+        this.scheduleAttempt({ isCorrection: true, triggerMsgKey });
       }
     }
   }

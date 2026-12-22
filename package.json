@@ -7,8 +7,11 @@
   "scripts": {
     "start": "node src/index.js",
     "list-groups": "node src/index.js --list-groups",
+    "test": "node scripts/test-parser.js && node scripts/test-agent.js",
     "test:parser": "node scripts/test-parser.js",
-    "test:replay": "node scripts/replay-chat.js"
+    "test:agent": "node scripts/test-agent.js",
+    "test:replay": "node scripts/replay-chat.js",
+    "import:infoo": "node scripts/import-group-chat.js"
   },
   "engines": {
     "node": ">=20"

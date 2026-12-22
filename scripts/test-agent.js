@@ -1,0 +1,564 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { GeminiRouter } from '../src/ai/geminiRouter.js';
+import {
+  ScheduleManager,
+  classMatchesCell,
+  computeScheduleDiff,
+  formatSemester7Summary,
+} from '../src/services/scheduleManager.js';
+import {
+  ReminderStore,
+  parseIndonesianReminder,
+} from '../src/services/reminderStore.js';
+import { WaAgent } from '../src/ai/waAgent.js';
+import { GroupMemory } from '../src/services/groupMemory.js';
+import { SessionStore } from '../src/engine/sessionStore.js';
+import { parseListMessage } from '../src/engine/listParser.js';
+
+let passed = 0;
+
+async function runTest(name, fn) {
+  await fn();
+  passed++;
+  console.log(`PASS  ${name}`);
+}
+
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-wa-agent-test-'));
+
+try {
+  // === 1. Multi-Model Failover (timeout, 429 RPM/RPD, 503, Gemma folding) ===
+  await runTest('1. GeminiRouter fails over on timeout, 429 limit, and 503 error to Gemma', async () => {
+    const calls = [];
+    const mockFetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push({ url, body });
+
+      if (url.includes('gemini-3.5-flash-lite')) {
+        // Simulasi server lambat -> tunggu sampai di-abort timeout
+        return new Promise((_, reject) => {
+          init.signal.addEventListener('abort', () => {
+            const err = new Error('The operation was aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      if (url.includes('gemini-3.1-flash-lite')) {
+        return {
+          ok: false,
+          status: 429,
+          text: async () => JSON.stringify({ error: { message: 'Quota exceeded for metric requestsPerDay' } }),
+        };
+      }
+      if (url.includes('gemini-3.8-flash')) {
+        return {
+          ok: false,
+          status: 503,
+          text: async () => JSON.stringify({ error: { message: 'Service Unavailable' } }),
+        };
+      }
+      if (url.includes('gemma-4-31b-it')) {
+        // Pastikan systemInstruction sudah dilipat ke contents untuk model Gemma
+        assert.equal(body.systemInstruction, undefined);
+        assert.match(body.contents[0].parts[0].text, /\[INSTRUKSI SISTEM\]/);
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: 'Halo dari Gemma fallback!' }] } }],
+            }),
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const router = new GeminiRouter({
+      apiKey: 'test-key',
+      chatModels: [
+        'gemini-3.5-flash-lite',
+        'gemini-3.1-flash-lite',
+        'gemini-3.8-flash',
+        'gemma-4-31b-it',
+      ],
+      chatTimeoutMs: 40,
+      fetchImpl: mockFetch,
+    });
+
+    const res = await router.generate({
+      task: 'chat',
+      systemInstruction: 'Kamu asisten UMM.',
+      prompt: 'Halo',
+    });
+
+    assert.equal(res.modelId, 'gemma-4-31b-it');
+    assert.equal(res.text, 'Halo dari Gemma fallback!');
+    assert.equal(res.attemptedCount, 4);
+
+    const statusMap = new Map(router.getStatusSummary().map((s) => [s.modelId, s]));
+    assert.equal(statusMap.get('gemini-3.5-flash-lite').cooldownReason, 'TIMEOUT');
+    assert.equal(statusMap.get('gemini-3.1-flash-lite').cooldownReason, 'QUOTA_DAILY');
+    assert.equal(statusMap.get('gemini-3.8-flash').cooldownReason, 'SERVER_503');
+    assert.equal(statusMap.get('gemma-4-31b-it').available, true);
+
+    // Request kedua harus langsung memakai gemma-4-31b-it tanpa mengulang model yang sedang cooldown
+    const res2 = await router.generate({
+      task: 'chat',
+      systemInstruction: 'Kamu asisten UMM.',
+      prompt: 'Tes lagi',
+    });
+    assert.equal(res2.modelId, 'gemma-4-31b-it');
+    assert.equal(res2.attemptedCount, 1);
+  });
+
+  // === 2. Pencocokan kode kelas UMM ===
+  await runTest('2. classMatchesCell handles UMM class formats (A,B / AB / A1 / A/C,B,D / C/G 1)', () => {
+    assert.equal(classMatchesCell('A', 'A, B'), true);
+    assert.equal(classMatchesCell('B', 'A, B'), true);
+    assert.equal(classMatchesCell('C', 'A, B'), false);
+    assert.equal(classMatchesCell('A', 'AB'), true);
+    assert.equal(classMatchesCell('E', 'EF'), true);
+    assert.equal(classMatchesCell('I', 'GHI'), true);
+    assert.equal(classMatchesCell('A', 'A1'), true);
+    assert.equal(classMatchesCell('A1', 'A1'), true);
+    assert.equal(classMatchesCell('A', 'A/C,B,D'), true);
+    assert.equal(classMatchesCell('C1', 'C/G 1'), true);
+    assert.equal(classMatchesCell('K', 'I, J'), false);
+  });
+
+  // === 3. ScheduleManager: PDF ingest, dedupe hash, diff revisi, warna kuning Smt 7, & lookup semua MK ===
+  const sampleV1 = {
+    title: 'Jadwal UAS Ganjil 2026/2027 Prodi Informatika UMM',
+    type: 'UAS',
+    semester: 'Ganjil',
+    academicYear: '2026/2027',
+    entries: [
+      {
+        date: '11/2/2026',
+        day: 'Senin',
+        time: '10:20 - 11:20',
+        session: '3',
+        course: 'Penjaminan Kualitas Perangkat Lunak',
+        color: 'kuning',
+        semesterLevel: 'semester_7',
+        isSemester7: true,
+        rooms: [
+          { room: '401 GKB 2', classes: 'A1' },
+          { room: '308B GKB 2', classes: 'B1' },
+        ],
+      },
+      {
+        date: '11/3/2026',
+        day: 'Selasa',
+        time: '09:10 - 10:10',
+        session: '2',
+        course: 'Etika Profesi',
+        color: 'kuning',
+        semesterLevel: 'semester_7',
+        isSemester7: true,
+        rooms: [
+          { room: '612 GKB 3', classes: 'A/C,B,D' },
+          { room: '611 GKB 3', classes: 'EF' },
+        ],
+      },
+      {
+        date: '11/5/2026',
+        day: 'Kamis',
+        time: '09:10 - 10:10',
+        session: '2',
+        course: 'Pembelajaran Mesin',
+        color: 'putih',
+        semesterLevel: 'umum',
+        isSemester7: false,
+        rooms: [
+          { room: '308B GKB 2', classes: 'A, B' },
+          { room: 'R.Sidang FT GKB 3', classes: 'C, D' },
+        ],
+      },
+    ],
+  };
+
+  const sampleV2 = {
+    ...sampleV1,
+    entries: [
+      sampleV1.entries[0],
+      {
+        ...sampleV1.entries[1],
+        time: '10:20 - 11:20',
+        session: '3',
+      },
+      {
+        ...sampleV1.entries[2],
+        rooms: [
+          { room: '601 GKB 4', classes: 'A, B' },
+          { room: 'R.Sidang FT GKB 3', classes: 'C, D' },
+        ],
+      },
+    ],
+  };
+
+  let parseCallCount = 0;
+  const mockScheduleRouter = {
+    isConfigured: () => true,
+    generate: async () => {
+      parseCallCount++;
+      return {
+        text: JSON.stringify(parseCallCount === 1 ? sampleV1 : sampleV2),
+        modelId: 'gemini-3.8-flash',
+        latencyMs: 120,
+      };
+    },
+  };
+
+  const broadcastLog = [];
+  const scheduleMgr = new ScheduleManager({
+    geminiRouter: mockScheduleRouter,
+    baseDir: path.join(tmpRoot, 'schedules'),
+    onScheduleUpdated: async (payload) => {
+      broadcastLog.push(payload);
+    },
+  });
+
+  await runTest('3. ScheduleManager ingests PDF v1, filters yellow Smt 7 summary, & deduplicates identical PDF', async () => {
+    const pdfV1 = Buffer.from('%PDF-1.4 mock-schedule-v1');
+    const r1 = await scheduleMgr.ingestPdfBuffer({
+      buffer: pdfV1,
+      fileName: 'Jadwal-UAS-2026_2027.pdf',
+      sourceLabel: 'test',
+    });
+
+    assert.equal(r1.changed, true);
+    assert.equal(r1.schedule.version, 1);
+    assert.equal(r1.schedule.entries.length, 3);
+    assert.equal(broadcastLog.length, 1);
+    // Rangkuman otomatis fokus warna kuning (Semester 7)
+    assert.match(r1.summaryText, /Penjaminan Kualitas Perangkat Lunak/);
+    assert.match(r1.summaryText, /Etika Profesi/);
+    assert.doesNotMatch(r1.summaryText, /• \*Pembelajaran Mesin\*/);
+
+    // Kirim PDF identik lagi -> harus duplicate (0 panggilan AI tambahan)
+    const rDup = await scheduleMgr.ingestPdfBuffer({
+      buffer: pdfV1,
+      fileName: 'Jadwal-UAS-2026_2027.pdf',
+      sourceLabel: 'test',
+    });
+    assert.equal(rDup.duplicate, true);
+    assert.equal(parseCallCount, 1);
+  });
+
+  await runTest('4. ScheduleManager detects revision diff + inbox folder auto-scan', async () => {
+    // Drop PDF v2 ke folder inbox
+    const inboxPdf = path.join(tmpRoot, 'schedules', 'inbox', 'Jadwal-UAS-2026_2027-rev2.pdf');
+    fs.writeFileSync(inboxPdf, Buffer.from('%PDF-1.4 mock-schedule-v2-revised'));
+
+    const results = await scheduleMgr.scanInboxOnce();
+    assert.equal(results.length, 1);
+    assert.equal(results[0].schedule.version, 2);
+    assert.equal(results[0].diff.hasChanges, true);
+    assert.equal(results[0].diff.changed.length, 2);
+    assert.match(results[0].summaryText, /REVISI/);
+    assert.match(results[0].summaryText, /PERUBAHAN DARI VERSI SEBELUMNYA/);
+    assert.match(results[0].summaryText, /Pembelajaran Mesin/);
+    assert.match(results[0].summaryText, /601 GKB 4/);
+    // File inbox sudah dipindahkan ke inbox/processed/
+    assert.equal(fs.existsSync(inboxPdf), false);
+  });
+
+  await runTest('5. ScheduleManager accurately looks up non-yellow course (Pembelajaran Mesin A) & aliases (pkpl, etprof)', () => {
+    const q1 = scheduleMgr.searchCourses('pembelajaran mesin A itu di ruangan mana dan jam berapa?');
+    assert.equal(q1.requestedClass, 'A');
+    assert.ok(q1.matches.length >= 1);
+    assert.equal(q1.matches[0].entry.course, 'Pembelajaran Mesin');
+    assert.equal(q1.matches[0].matchingRooms[0].room, '601 GKB 4');
+
+    const q2 = scheduleMgr.searchCourses('etprof kelas E jam berapa?');
+    assert.equal(q2.requestedClass, 'E');
+    assert.equal(q2.matches[0].entry.course, 'Etika Profesi');
+    assert.equal(q2.matches[0].matchingRooms[0].room, '611 GKB 3');
+
+    const q3 = scheduleMgr.searchCourses('pkpl B1 ruang mana');
+    assert.equal(q3.requestedClass, 'B1');
+    assert.equal(q3.matches[0].entry.course, 'Penjaminan Kualitas Perangkat Lunak');
+    assert.equal(q3.matches[0].matchingRooms[0].room, '308B GKB 2');
+  });
+
+  // === 4. ReminderStore: parser waktu & isolasi targetJid ===
+  await runTest('6. ReminderStore parses Indonesian dates/times and isolates targets', async () => {
+    const baseMs = Date.parse('2026-12-22T10:00:00+07:00');
+    const p1 = parseIndonesianReminder('15 menit lagi cek web', baseMs);
+    assert.equal(p1.remindAtMs, baseMs + 15 * 60_000);
+    assert.equal(p1.message, 'cek web');
+
+    const p2 = parseIndonesianReminder('besok jam 08.00 bawa KTM', baseMs);
+    assert.equal(p2.remindAtMs, Date.parse('2026-12-23T08:00:00+07:00'));
+    assert.equal(p2.message, 'bawa KTM');
+
+    const fired = [];
+    const remStore = new ReminderStore({
+      filePath: path.join(tmpRoot, 'reminders.json'),
+      onDue: async (item) => fired.push(item),
+    });
+
+    remStore.addReminder({
+      targetJid: '6280000000001@s.whatsapp.net',
+      scope: 'owner_dm',
+      message: 'Bimbingan pribadi Bu Nurhay',
+      remindAtMs: baseMs + 1000,
+    });
+    remStore.addReminder({
+      targetJid: 'infoo@g.us',
+      scope: 'group',
+      message: 'UAS Semester 7',
+      remindAtMs: baseMs + 5000,
+    });
+
+    assert.equal(remStore.listPendingForTarget('infoo@g.us').length, 1);
+    assert.equal(remStore.listPendingForTarget('infoo@g.us')[0].message, 'UAS Semester 7');
+    assert.equal(remStore.listPendingForTarget('6280000000001@s.whatsapp.net').length, 1);
+
+    await remStore.checkDueNow(baseMs + 2000);
+    assert.equal(fired.length, 1);
+    assert.equal(fired[0].targetJid, '6280000000001@s.whatsapp.net');
+  });
+
+  // === 5. WaAgent: Dual-Owner (Bot + Utama), Isolasi Privasi Bimbingan, Blokir Grup Dosen, & Anti-Loop ===
+  await runTest('7. WaAgent enforces dual-owner parity, privacy isolation, blocks Bimbingan TA & stranger DMs', async () => {
+    const sentReplies = [];
+    const capturedPrompts = [];
+    const sentIds = new Set();
+
+    const sessionStore = new SessionStore(path.join(tmpRoot, 'bimbingan-state.json'));
+    sessionStore.openSession({
+      msgId: 'open-1',
+      parsed: parseListMessage('Saya buka bimbingan Kamis:\n1.'),
+      timestampMs: Date.now(),
+      senderJid: 'dosen@s.whatsapp.net',
+    });
+    sessionStore.setStatus('SUBMITTED', { targetSection: 'Kamis', addedMembers: ['Vinito', 'Agus', 'Richa'] });
+
+    const remStore = new ReminderStore({ filePath: path.join(tmpRoot, 'agent-rem.json') });
+    const mockAgentRouter = {
+      isConfigured: () => true,
+      getStatusSummary: () => [{ modelId: 'gemini-3.5-flash-lite', available: true, cooldownRemainingSec: 0, cooldownReason: null, ok: 1, fail: 0 }],
+      generate: async (req) => {
+        capturedPrompts.push(req);
+        return {
+          text: 'Pembelajaran Mesin kelas A ada di ruang 601 GKB 4, Kamis 11/5/2026 jam 09:10-10:10 WIB.',
+          modelId: 'gemini-3.5-flash-lite',
+          latencyMs: 80,
+        };
+      },
+    };
+
+    const agent = new WaAgent({
+      config: {
+        assistant: {
+          enabled: true,
+          dryRun: false,
+          ownerDmJid: '6280000000001@s.whatsapp.net',
+          allowNaturalChatInOwnerDm: true,
+          replyCooldownSeconds: 0,
+          showModelFooter: false,
+          signatureFooter: {
+            enabled: true,
+            prefix: '🤖 Bot by',
+            mentionJid: '6280000000001@s.whatsapp.net',
+          },
+        },
+      },
+      geminiRouter: mockAgentRouter,
+      scheduleManager: scheduleMgr,
+      reminderStore: remStore,
+      sessionStore,
+      sendMessage: async (jid, text, _quoted, mentions = []) => {
+        const id = `bot-sent-${sentReplies.length + 1}`;
+        sentIds.add(id);
+        sentReplies.push({ jid, text, id, mentions });
+        return { key: { id } };
+      },
+      isSentByBot: (id) => sentIds.has(id),
+    });
+
+    // Bot ditautkan ke nomor dummy 0002, nomor utama owner adalah dummy 0001
+    agent.configureIdentity({
+      botJids: ['6280000000002@s.whatsapp.net', '100000000000002@lid'],
+      ownerDmJid: '6280000000001@s.whatsapp.net',
+      ownerJids: ['6280000000001@s.whatsapp.net', '6280000000002@s.whatsapp.net'],
+      infoGroupJid: 'infoo@g.us',
+      allowedGroupJids: ['infoo@g.us', 'bimbingan-prod@g.us'], // sengaja coba masukkan grup dosen -> harus tetap terblokir!
+      blockedGroupJids: ['bimbingan-prod@g.us'],
+    });
+
+    // (a) Pesan @tag ke bot di grup Bimbingan TA (dosen) -> WAJIB diabaikan total!
+    const handledBlocked = await agent.handleMessage({
+      id: 'msg-dosen-1',
+      remoteJid: 'bimbingan-prod@g.us',
+      fromMe: false,
+      participant: 'teman@s.whatsapp.net',
+      pushName: 'Teman',
+      text: '@6280000000002 pembelajaran mesin A ruang mana?',
+      mentionedJids: ['6280000000002@s.whatsapp.net'],
+    });
+    assert.equal(handledBlocked, false);
+    assert.equal(sentReplies.length, 0);
+
+    // (b) DM dari orang asing -> WAJIB diabaikan!
+    const handledStrangerDm = await agent.handleMessage({
+      id: 'msg-stranger-1',
+      remoteJid: '6281111111111@s.whatsapp.net',
+      fromMe: false,
+      participant: '6281111111111@s.whatsapp.net',
+      pushName: 'Orang Asing',
+      text: '!bimbingan',
+      mentionedJids: [],
+    });
+    assert.equal(handledStrangerDm, false);
+    assert.equal(sentReplies.length, 0);
+
+    // (c) Teman @tag bot via LID di grup infoo -> dijawab akurat TANPA bocoran bimbingan!
+    const handledInfoo = await agent.handleMessage({
+      id: 'msg-infoo-1',
+      remoteJid: 'infoo@g.us',
+      fromMe: false,
+      participant: 'teman@s.whatsapp.net',
+      pushName: 'Budi',
+      text: '@6280000000002 pembelajaran mesin A di ruang mana jam berapa?',
+      mentionedJids: ['100000000000002@lid'],
+    });
+    assert.equal(handledInfoo, true);
+    assert.equal(sentReplies.length, 1);
+    assert.equal(sentReplies[0].jid, 'infoo@g.us');
+    assert.match(sentReplies[0].text, /601 GKB 4/);
+    assert.doesNotMatch(sentReplies[0].text, /gemini-3\.5-flash-lite/);
+    assert.match(sentReplies[0].text, /_🤖 Bot by @6280000000001_/);
+    assert.deepEqual(sentReplies[0].mentions, ['6280000000001@s.whatsapp.net']);
+    assert.doesNotMatch(capturedPrompts[0].systemInstruction, /DATA PRIBADI BIMBINGAN TA/);
+    assert.doesNotMatch(capturedPrompts[0].systemInstruction, /Vinito/);
+
+    // (d) !bimbingan di grup infoo -> tidak bocor (tanpa tag diabaikan; dengan tag ditolak)
+    assert.equal(
+      await agent.handleMessage({
+        id: 'msg-infoo-2a',
+        remoteJid: 'infoo@g.us',
+        fromMe: false,
+        participant: 'teman@s.whatsapp.net',
+        pushName: 'Budi',
+        text: '!bimbingan',
+        mentionedJids: [],
+      }),
+      false
+    );
+    await agent.handleMessage({
+      id: 'msg-infoo-2b',
+      remoteJid: 'infoo@g.us',
+      fromMe: false,
+      participant: 'teman@s.whatsapp.net',
+      pushName: 'Budi',
+      text: '@6280000000002 !bimbingan',
+      mentionedJids: ['6280000000002@s.whatsapp.net'],
+    });
+    assert.match(sentReplies[1].text, /bersifat pribadi/i);
+
+    // (e) Self-chat nomor bot: catatan biasa -> TIDAK diganggu!
+    const handledSelfNote = await agent.handleMessage({
+      id: 'msg-bot-note',
+      remoteJid: '6280000000002@s.whatsapp.net',
+      fromMe: true,
+      participant: '6280000000002@s.whatsapp.net',
+      pushName: 'BotAccount',
+      text: 'Catatan pribadi biasa tanpa prefix',
+      mentionedJids: [],
+    });
+    assert.equal(handledSelfNote, false);
+
+    // (f) Self-chat nomor bot dengan !bimbingan -> BERHASIL!
+    await agent.handleMessage({
+      id: 'msg-bot-bimb',
+      remoteJid: '6280000000002@s.whatsapp.net',
+      fromMe: true,
+      participant: '6280000000002@s.whatsapp.net',
+      pushName: 'BotAccount',
+      text: '!bimbingan',
+      mentionedJids: [],
+    });
+    assert.match(sentReplies[2].text, /Status Sesi Bimbingan Terakhir/);
+    assert.match(sentReplies[2].text, /Vinito, Agus, Richa/);
+
+    // (g) Nomor utama owner chat pribadi ke bot (via format asli Baileys 6.7.24: remoteJid @lid + senderPn!) ->
+    //     1) Fitur !bimbingan SAMA PENUH dengan self-chat bot!
+    await agent.handleMessage({
+      id: 'msg-owner-bimb',
+      remoteJid: '100000000000001@lid',
+      remoteJidAlt: '6280000000001@s.whatsapp.net',
+      senderPn: '6280000000001@s.whatsapp.net',
+      senderLid: '100000000000001@lid',
+      fromMe: false,
+      participant: '100000000000001@lid',
+      participantAlt: '6280000000001@s.whatsapp.net',
+      pushName: 'Owner',
+      text: '!bimbingan',
+      mentionedJids: [],
+    });
+    assert.equal(sentReplies[3].jid, '100000000000001@lid');
+    assert.match(sentReplies[3].text, /Status Sesi Bimbingan Terakhir/);
+    assert.match(sentReplies[3].text, /Vinito, Agus, Richa/);
+
+    //     2) Owner chat bebas natural TANPA prefix '!bot' -> langsung dijawab AI dengan akses konteks penuh!
+    await agent.handleMessage({
+      id: 'msg-owner-natural',
+      remoteJid: '100000000000001@lid',
+      fromMe: false,
+      participant: '100000000000001@lid',
+      pushName: 'Owner',
+      text: 'pembelajaran mesin A di ruang mana dan jam berapa?',
+      mentionedJids: [],
+    });
+    assert.equal(sentReplies[4].jid, '100000000000001@lid');
+    assert.match(sentReplies[4].text, /601 GKB 4/);
+    // Di DM pribadi owner, konteks bimbingan pribadi ikut tersedia bila ditanya
+    assert.match(capturedPrompts[1].systemInstruction, /DATA PRIBADI BIMBINGAN TA/);
+
+    // (h) Pesan yang dikirim bot sendiri -> diabaikan anti-loop!
+    const handledSelfLoop = await agent.handleMessage({
+      id: sentReplies[0].id,
+      remoteJid: 'infoo@g.us',
+      fromMe: true,
+      participant: '6280000000002@s.whatsapp.net',
+      text: '!uas',
+      mentionedJids: [],
+    });
+    assert.equal(handledSelfLoop, false);
+  });
+
+  // === 6. GroupMemory: impor markdown, pencarian arsip, & simpan chat baru ===
+  await runTest('8. GroupMemory imports chat.md, searches relevant infoo context, and appends live messages', () => {
+    const gm = new GroupMemory({ baseDir: path.join(tmpRoot, 'group-memory') });
+    const sampleMd = `## December 3, 2026
+[5:41 PM] **Raffi It 2:** ono sing ngerti a TU/ruang dosen infor buka e jam piro
+[6:03 PM] **novita Baru It:** jam 6.45 biasanya sudah dibuka sama yang bersih tapi orang TU baru dateng jam 7
+[6:07 PM] **Raffi It 2:** [Sticker]
+## September 13, 2026
+[12:12 PM] **You:** Daftar Grup WA Mata Kuliah: https://docs.google.com/spreadsheets/d/TEST123`;
+
+    const count = gm.importFromMarkdown(sampleMd, { ownerDisplayName: 'Agus' });
+    assert.equal(count, 3); // Sticker diabaikan
+
+    const hitsTu = gm.searchArchive('TU infor buka jam berapa rek?');
+    assert.ok(hitsTu.some((h) => h.text.includes('6.45')));
+
+    const hitsSheet = gm.searchArchive('link spreadsheet grup matkul mana');
+    assert.ok(hitsSheet.some((h) => h.text.includes('docs.google.com/spreadsheets')));
+
+    const appended = gm.appendLiveMessage({ sender: 'Boby', text: 'besok presentasi ML jam 9 di GKB 2' });
+    assert.equal(appended, true);
+    const hitsLive = gm.searchArchive('presentasi ML GKB 2');
+    assert.ok(hitsLive.some((h) => h.sender === 'Boby'));
+  });
+
+  console.log(`\nALL ${passed} AGENT & SCHEDULE TESTS PASSED!`);
+} finally {
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+}

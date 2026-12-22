@@ -54,6 +54,9 @@
     "partialFillWhenLowQuota": true,
     "allowAutoCorrectOverwrite": true,
     "maxAutoCorrect": 1,
+    "overwriteWindowSeconds": 30,
+    "onlyAutoCorrectWhenAllAddedMissing": true,
+    "teamSenderJids": [],
     "simulateTyping": true,
     "markReadBeforeReply": true,
     "readDelayMs": [300, 600],
@@ -63,5 +66,73 @@
     "postSendWatchSeconds": 15,
     "dedupeSessionCooldownMinutes": 30,
     "beepsOnAction": true
+  },
+  "assistant": {
+    "enabled": true,
+    "dryRun": false,
+    "ownerDmJid": "628xxxxxxxxxx@s.whatsapp.net",
+    "ownerDmLid": "",
+    "ownerJids": [
+      "628xxxxxxxxxx@s.whatsapp.net",
+      "628yyyyyyyyyy@s.whatsapp.net"
+    ],
+    "allowNaturalChatInOwnerDm": true,
+    "forwardBimbinganToOwnerDm": true,
+    "infoGroup": {
+      "nameMatch": "infoo",
+      "jid": null
+    },
+    "allowedGroups": [
+      {
+        "nameMatch": "infoo",
+        "jid": null
+      },
+      {
+        "nameMatch": "Agus siuu",
+        "jid": null
+      }
+    ],
+    "replyCooldownSeconds": 3,
+    "historyLimit": 10,
+    "showModelFooter": false,
+    "signatureFooter": {
+      "enabled": false,
+      "prefix": "",
+      "mentionJid": null
+    },
+    "ai": {
+      "chatTimeoutMs": 15000,
+      "documentTimeoutMs": 60000,
+      "chatModels": [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
+        "gemma-4-31b-it",
+        "gemma-4-26b-a4b-it"
+      ],
+      "documentModels": [
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite"
+      ]
+    }
+  },
+  "ummSchedule": {
+    "enabled": true,
+    "inboxPollSeconds": 5,
+    "urlPollMinutes": 5,
+    "browserCheckReminder": {
+      "enabled": true,
+      "hoursWib": [8, 13, 18],
+      "url": "https://informatika.umm.ac.id/jadwal-kuliah/"
+    }
   }
 }

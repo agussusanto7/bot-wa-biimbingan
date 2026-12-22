@@ -4,6 +4,7 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
   Browsers,
+  downloadMediaMessage,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
@@ -60,142 +61,160 @@ export function cacheGroupMetadata(meta) {
 }
 
 export async function createWhatsAppClient({ config, onReady, onMessages, onMessagesUpdate }) {
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  let version;
-  try {
-    const latest = await fetchLatestBaileysVersion();
-    version = latest.version;
-    logger.info(`Menggunakan protokol WA Web v${version.join('.')}`);
-  } catch (err) {
-    logger.warn('Gagal mengambil versi terbaru WA Web, memakai default Baileys.', {
-      err: err.message,
-    });
-  }
-
-  const sock = makeWASocket({
-    ...(version ? { version } : {}),
-    auth: state,
-    logger: pino({ level: 'silent' }),
-    printQRInTerminal: false,
-    browser: Browsers.windows('Desktop'),
-    syncFullHistory: false,
-    markOnlineOnConnect: false,
-    generateHighQualityLinkPreview: false,
-    msgRetryCounterCache,
-    maxMsgRetryCount: 2,
-    retryRequestDelayMs: 500,
-    shouldIgnoreJid: (jid) => jid === 'status@broadcast' || jid?.endsWith('@newsletter'),
-    cachedGroupMetadata: async (jid) => groupMetadataCache.get(normalizeJid(jid)),
-    getMessage: async (key) => recentMessagesCache.get(msgCacheKey(key)),
-  });
-
-  let pairingRequested = false;
+  let currentSock = null;
   let shouldReconnect = true;
+  let reconnectTimer = null;
 
-  sock.ev.on('creds.update', saveCreds);
-
-  sock.ev.on('groups.update', (updates) => {
-    for (const upd of updates || []) {
-      if (!upd?.id) continue;
-      const existing = groupMetadataCache.get(normalizeJid(upd.id));
-      if (existing) {
-        groupMetadataCache.set(normalizeJid(upd.id), { ...existing, ...upd });
-      }
+  async function startSocket() {
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    let version;
+    try {
+      const latest = await fetchLatestBaileysVersion();
+      version = latest.version;
+      logger.info(`Menggunakan protokol WA Web v${version.join('.')}`);
+    } catch (err) {
+      logger.warn('Gagal mengambil versi terbaru WA Web, memakai default Baileys.', {
+        err: err.message,
+      });
     }
-  });
 
-  sock.ev.on('group-participants.update', ({ id }) => {
-    if (!id) return;
-    groupMetadataCache.del(normalizeJid(id));
-  });
+    const sock = makeWASocket({
+      ...(version ? { version } : {}),
+      auth: state,
+      logger: pino({ level: 'silent' }),
+      printQRInTerminal: false,
+      browser: Browsers.windows('Desktop'),
+      syncFullHistory: false,
+      markOnlineOnConnect: false,
+      generateHighQualityLinkPreview: false,
+      msgRetryCounterCache,
+      maxMsgRetryCount: 2,
+      retryRequestDelayMs: 500,
+      shouldIgnoreJid: (jid) => jid === 'status@broadcast' || jid?.endsWith('@newsletter'),
+      cachedGroupMetadata: async (jid) => groupMetadataCache.get(normalizeJid(jid)),
+      getMessage: async (key) => recentMessagesCache.get(msgCacheKey(key)),
+    });
 
-  sock.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect, qr } = update;
+    currentSock = sock;
+    let pairingRequested = false;
 
-    if (qr) {
-      if (config.usePairingCode && config.pairingPhoneNumber && !state.creds.registered) {
-        if (!pairingRequested) {
-          pairingRequested = true;
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('groups.update', (updates) => {
+      for (const upd of updates || []) {
+        if (!upd?.id) continue;
+        const existing = groupMetadataCache.get(normalizeJid(upd.id));
+        if (existing) {
+          groupMetadataCache.set(normalizeJid(upd.id), { ...existing, ...upd });
+        }
+      }
+    });
+
+    sock.ev.on('group-participants.update', ({ id }) => {
+      if (!id) return;
+      groupMetadataCache.del(normalizeJid(id));
+    });
+
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr) {
+        if (config.usePairingCode && config.pairingPhoneNumber && !state.creds.registered) {
+          if (!pairingRequested) {
+            pairingRequested = true;
+            try {
+              const cleanNumber = String(config.pairingPhoneNumber).replace(/\D/g, '');
+              const code = await sock.requestPairingCode(cleanNumber);
+              logger.info(`PAIRING CODE WA Utama: ${code}`);
+              logger.info('Buka WA HP -> Perangkat Tertaut -> Tautkan dengan nomor telepon.');
+            } catch (err) {
+              logger.error('Gagal meminta pairing code', { err: err.message });
+            }
+          }
+        } else {
+          logger.info('Scan QR berikut dengan WA Utama (Perangkat Tertaut -> Tautkan Perangkat):');
+          qrcode.generate(qr, { small: true });
+        }
+      }
+
+      if (connection === 'open') {
+        const meJid = normalizeJid(sock.user?.id || '');
+        logger.info('Terhubung ke WhatsApp!', { me: meJid, name: sock.user?.name || '' });
+        if (onReady) {
           try {
-            const cleanNumber = String(config.pairingPhoneNumber).replace(/\D/g, '');
-            const code = await sock.requestPairingCode(cleanNumber);
-            logger.info(`PAIRING CODE WA Utama: ${code}`);
-            logger.info('Buka WA HP -> Perangkat Tertaut -> Tautkan dengan nomor telepon.');
+            await onReady(sock);
           } catch (err) {
-            logger.error('Gagal meminta pairing code', { err: err.message });
+            logger.error('Error di handler onReady', { err: err.message });
           }
         }
-      } else {
-        logger.info('Scan QR berikut dengan WA Utama (Perangkat Tertaut -> Tautkan Perangkat):');
-        qrcode.generate(qr, { small: true });
       }
-    }
 
-    if (connection === 'open') {
-      const meJid = normalizeJid(sock.user?.id || '');
-      logger.info('Terhubung ke WhatsApp!', { me: meJid, name: sock.user?.name || '' });
-      if (onReady) {
-        try {
-          await onReady(sock);
-        } catch (err) {
-          logger.error('Error di handler onReady', { err: err.message });
+      if (connection === 'close') {
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+        logger.warn('Koneksi WhatsApp tertutup.', {
+          statusCode,
+          reason: lastDisconnect?.error?.message || 'unknown',
+        });
+
+        if (isLoggedOut) {
+          logger.error(
+            'Sesi WA logout. Hapus folder auth_info/ lalu jalankan ulang untuk scan QR kembali.'
+          );
+          shouldReconnect = false;
+          return;
+        }
+
+        if (shouldReconnect) {
+          logger.info('Mencoba reconnect dalam 3 detik...');
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            if (!shouldReconnect) return;
+            startSocket().catch((err) => {
+              logger.error('Reconnect gagal', { err: err.message });
+            });
+          }, 3000);
         }
       }
-    }
+    });
 
-    if (connection === 'close') {
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const isLoggedOut = statusCode === DisconnectReason.loggedOut;
-      logger.warn('Koneksi WhatsApp tertutup.', {
-        statusCode,
-        reason: lastDisconnect?.error?.message || 'unknown',
+    if (onMessages) {
+      sock.ev.on('messages.upsert', async (event) => {
+        try {
+          await onMessages(sock, event);
+        } catch (err) {
+          logger.error('Error memproses messages.upsert', { err: err.message });
+        }
       });
-
-      if (isLoggedOut) {
-        logger.error(
-          'Sesi WA logout. Hapus folder auth_info/ lalu jalankan ulang untuk scan QR kembali.'
-        );
-        shouldReconnect = false;
-        return;
-      }
-
-      if (shouldReconnect) {
-        logger.info('Mencoba reconnect dalam 3 detik...');
-        setTimeout(() => {
-          createWhatsAppClient({ config, onReady, onMessages, onMessagesUpdate }).catch((err) => {
-            logger.error('Reconnect gagal', { err: err.message });
-          });
-        }, 3000);
-      }
     }
-  });
 
-  if (onMessages) {
-    sock.ev.on('messages.upsert', async (event) => {
-      try {
-        await onMessages(sock, event);
-      } catch (err) {
-        logger.error('Error memproses messages.upsert', { err: err.message });
-      }
-    });
+    if (onMessagesUpdate) {
+      sock.ev.on('messages.update', async (updates) => {
+        try {
+          await onMessagesUpdate(sock, updates);
+        } catch (err) {
+          logger.error('Error memproses messages.update', { err: err.message });
+        }
+      });
+    }
+
+    return sock;
   }
 
-  if (onMessagesUpdate) {
-    sock.ev.on('messages.update', async (updates) => {
-      try {
-        await onMessagesUpdate(sock, updates);
-      } catch (err) {
-        logger.error('Error memproses messages.update', { err: err.message });
-      }
-    });
-  }
+  await startSocket();
 
   return {
-    sock,
+    get sock() {
+      return currentSock;
+    },
     stop: () => {
       shouldReconnect = false;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       try {
-        sock.end(undefined);
+        currentSock?.end(undefined);
       } catch {
         // ignore
       }
@@ -203,16 +222,20 @@ export async function createWhatsAppClient({ config, onReady, onMessages, onMess
   };
 }
 
-export async function listAllGroups(sock) {
-  const groups = await sock.groupFetchAllParticipating();
-  return Object.values(groups).sort((a, b) => (a.subject || '').localeCompare(b.subject || ''));
+export async function downloadMediaBuffer(msg, sock) {
+  return downloadMediaMessage(
+    msg,
+    'buffer',
+    {},
+    {
+      logger: pino({ level: 'silent' }),
+      reuploadRequest: sock?.updateMediaMessage,
+    }
+  );
 }
 
-export async function resolveTargetGroup(sock, groupConfig) {
-  const groups = await listAllGroups(sock);
-  for (const g of groups) {
-    cacheGroupMetadata(g);
-  }
+export function matchGroupFromList(groups, groupConfig) {
+  if (!groupConfig) return null;
   if (groupConfig.jid) {
     const exact = groups.find((g) => normalizeJid(g.id) === normalizeJid(groupConfig.jid));
     if (exact) return exact;
@@ -226,4 +249,17 @@ export async function resolveTargetGroup(sock, groupConfig) {
     groups.find((g) => (g.subject || '').toLowerCase().includes(target)) ||
     null
   );
+}
+
+export async function listAllGroups(sock) {
+  const groups = await sock.groupFetchAllParticipating();
+  return Object.values(groups).sort((a, b) => (a.subject || '').localeCompare(b.subject || ''));
+}
+
+export async function resolveTargetGroup(sock, groupConfig, preloadedGroups = null) {
+  const groups = preloadedGroups || (await listAllGroups(sock));
+  for (const g of groups) {
+    cacheGroupMetadata(g);
+  }
+  return matchGroupFromList(groups, groupConfig);
 }

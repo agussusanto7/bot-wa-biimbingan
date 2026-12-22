@@ -74,6 +74,7 @@ export class SessionStore {
       submittedMsgId: null,
       targetSection: null,
       addedMembers: [],
+      optOutMembers: [],
       autoCorrectCount: 0,
       lastSenderWasSelf: false,
       updatedAt: Date.now(),
@@ -112,6 +113,19 @@ export class SessionStore {
     if (!session) return null;
     session.status = status;
     Object.assign(session, extra, { updatedAt: Date.now() });
+    this.save();
+    return session;
+  }
+
+  addOptOutMembers(names = []) {
+    const session = this.state.activeSession;
+    if (!session || !Array.isArray(names) || names.length === 0) return session;
+    const current = new Set(session.optOutMembers || []);
+    for (const n of names) {
+      if (n) current.add(n);
+    }
+    session.optOutMembers = Array.from(current);
+    session.updatedAt = Date.now();
     this.save();
     return session;
   }

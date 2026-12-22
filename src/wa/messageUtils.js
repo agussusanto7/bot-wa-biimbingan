@@ -7,8 +7,12 @@ export function cleanInvisible(text = '') {
 
 export function normalizeJid(jid = '') {
   if (!jid) return '';
-  const [userPart, domain] = String(jid).split('@');
-  if (!domain) return String(jid);
+  const raw = String(jid).trim();
+  if (!raw.includes('@')) {
+    const digits = raw.replace(/\D/g, '');
+    return digits.length >= 8 ? `${digits}@s.whatsapp.net` : raw;
+  }
+  const [userPart, domain] = raw.split('@');
   const cleanUser = userPart.split(':')[0];
   return `${cleanUser}@${domain}`;
 }
@@ -136,12 +140,23 @@ export function extractMessageInfo(msg) {
     targetContent?.pollCreationMessage || targetContent?.pollCreationMessageV3
   );
   const isReaction = Boolean(targetContent?.reactionMessage);
+  const docMsg = targetContent?.documentMessage || null;
+  const hasDocument = Boolean(docMsg);
+
+  const senderPn = normalizeJid(msg.key.senderPn || msg.key.participantPn || '');
+  const senderLid = normalizeJid(msg.key.senderLid || msg.key.participantLid || '');
 
   return {
     id: msg.key.id || '',
     remoteJid: normalizeJid(msg.key.remoteJid || ''),
+    remoteJidAlt: normalizeJid(msg.key.remoteJidAlt || msg.key.senderPn || ''),
     fromMe: Boolean(msg.key.fromMe),
     participant: normalizeJid(msg.key.participant || msg.participant || msg.key.remoteJid || ''),
+    participantAlt: normalizeJid(
+      msg.key.participantAlt || msg.key.participantPn || msg.key.senderPn || ''
+    ),
+    senderPn,
+    senderLid,
     pushName: msg.pushName || '',
     timestampMs: toTimestampMs(msg.messageTimestamp),
     text,
@@ -152,6 +167,9 @@ export function extractMessageInfo(msg) {
     revokedId: isRevoke ? protocolMsg?.key?.id || '' : '',
     isEdit: wasEdited || isEditProtocol,
     editedTargetId: isEditProtocol ? protocolMsg?.key?.id || '' : '',
+    hasDocument,
+    documentFileName: docMsg?.fileName || '',
+    documentMimeType: docMsg?.mimetype || '',
     quotedText,
     quotedParticipant: normalizeJid(contextInfo?.participant || ''),
     quotedId: contextInfo?.stanzaId || '',
