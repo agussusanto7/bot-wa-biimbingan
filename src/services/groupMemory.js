@@ -273,7 +273,7 @@ export class GroupMemory {
     return top.map((x) => x.entry);
   }
 
-  buildPersonaBlock() {
+  buildPersonaBlock({ includeCampusFacts = false } = {}) {
     if (!this.profile) return '';
     const p = this.profile;
     const lines = [];
@@ -289,7 +289,7 @@ export class GroupMemory {
       );
     }
 
-    if (Array.isArray(p.campusFacts) && p.campusFacts.length > 0) {
+    if (includeCampusFacts && Array.isArray(p.campusFacts) && p.campusFacts.length > 0) {
       lines.push('Info kuliah & kampus yang diketahui grup:');
       for (const f of p.campusFacts) {
         lines.push(`- ${f}`);

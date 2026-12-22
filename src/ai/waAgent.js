@@ -1049,6 +1049,31 @@ export class WaAgent {
     // Bersihkan prefix (!bot / /bot / !ai / !jadwal / !uas / !uts) & @mention nomor bot
     let cleanQuery = rawText.replace(/^[!/](?:bot|ai|jadwal|uas|uts|smt7)\s+/i, '').trim();
     cleanQuery = stripOwnMention(cleanQuery, Array.from(this.botPhones));
+
+    // Jika pesan men-tag nomor/LID owner (280), ganti token @<id> menjadi "Agus" agar AI langsung paham siapa yang dimaksud!
+    const externalOwnerIds = [];
+    for (const j of this.ownerJids) {
+      if (this.matchesBotSelfJid(j)) continue;
+      const num = jidToPhone(j);
+      if (num) externalOwnerIds.push(num);
+    }
+    let mentionsAgusOwner = /\b(agus|agussiu+|gos|gus)\b/i.test(cleanQuery);
+    for (const oid of externalOwnerIds) {
+      const re = new RegExp(`@${oid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi');
+      if (re.test(cleanQuery)) {
+        cleanQuery = cleanQuery.replace(re, 'Agus');
+        mentionsAgusOwner = true;
+      }
+    }
+    if (!mentionsAgusOwner && Array.isArray(info.mentionedJids)) {
+      for (const mj of info.mentionedJids) {
+        if (!this.matchesBotSelfJid(mj) && this.matchesOwnerJid(mj)) {
+          mentionsAgusOwner = true;
+          break;
+        }
+      }
+    }
+
     if (!cleanQuery) {
       cleanQuery = 'Halo, ada yang bisa saya bantu?';
     }
@@ -1072,13 +1097,20 @@ export class WaAgent {
       }
     }
 
-    // Jika ada URL non-Cloudflare yang dipantau, lakukan live freshness check singkat saat ditanya jadwal
-    if (/(jadwal|uts|uas|ruang|jam|sesi|kelas|mk|matkul)/i.test(cleanQuery)) {
+    // Deteksi apakah pertanyaan ini memang tentang kuliah/jadwal/kampus (jangan paksa bawa kuliah/ML saat obrolan santai!)
+    const isAcademicQuery =
+      /(jadwal|uts|uas|ruang|ruangan|sesi|kelas|mk\b|matkul|mata\s*kuliah|kuliah|tugas|modul|codelab|dosen|pak\s+\w+|bu\s+\w+|skripsi|pra\s*skripsi|bimbingan|absen|khs|infokhs|tu\b|gkb|spreadsheet|link\s+grup|big\s*data|etika\s+profesi|etprof|pkpl|tki\b|tkc\b|citra|forensik|paralel|terdistribusi|manajemen\s+jaringan|rekayasa|pembelajaran\s*mesin|proyek\s+game|semester)/i.test(
+        cleanQuery
+      );
+
+    if (isAcademicQuery) {
       await this.scheduleManager.scanInboxOnce().catch(() => {});
     }
 
     const nowWibStr = formatWibDateTime(Date.now());
-    const scheduleContext = this.scheduleManager.buildGroundedScheduleContext(cleanQuery);
+    const scheduleContext = isAcademicQuery
+      ? this.scheduleManager.buildGroundedScheduleContext(cleanQuery)
+      : '';
     const pendingReminders = this.reminderStore.listPendingForTarget(info.remoteJid);
     const reminderContext =
       pendingReminders.length > 0
@@ -1086,7 +1118,7 @@ export class WaAgent {
             .slice(0, 5)
             .map((r) => `- ${formatWibDateTime(r.remindAtMs)}: ${r.message}`)
             .join('\n')
-        : 'Tidak ada reminder aktif.';
+        : '';
 
     // STRICT PRIVACY BOUNDARY:
     // Konteks bimbingan HANYA boleh disuntikkan jika scope adalah owner (DM 280 atau self-chat 5559)!
@@ -1098,41 +1130,38 @@ export class WaAgent {
       }
     }
 
-    // Memori & vibe grup "infoo" (aktif di grup infoo, grup testing bot wa, dan owner DM)
+    // Memori & vibe grup "infoo" — fakta kuliah hanya disuntikkan saat benar-benar tanya soal kuliah/kampus!
     let groupMemoryBlock = '';
     if (this.groupMemory) {
-      const personaBlock = this.groupMemory.buildPersonaBlock();
-      const archiveBlock = this.groupMemory.buildRelevantArchiveBlock(cleanQuery, { limit: 7 });
+      const personaBlock = this.groupMemory.buildPersonaBlock({
+        includeCampusFacts: isAcademicQuery,
+      });
+      const archiveBlock = this.groupMemory.buildRelevantArchiveBlock(cleanQuery, { limit: 6 });
       groupMemoryBlock = [personaBlock, archiveBlock].filter(Boolean).join('\n\n');
     }
 
     const systemInstruction = [
-      'Kamu adalah *Bot Asisten Agus Siuuuu* 🐐⚽ — bot asisten AI WhatsApp buatan *Agus* (mahasiswa Semester 7 Prodi Informatika UMM) yang aktif di grup "infoo".',
-      'Jawab dalam bahasa Indonesia santai, luwes, akrab, humoris, dan agak nyeleneh ala anak Informatika UMM Malang (boleh pakai sapaan santai seperti "rek", "ges", "bolo", "info A1", "no debat", "gas", "sikat miring", "wkwk" secukupnya agar asik & natural, tidak kaku/robotik, tapi tetap sopan, ringkas, dan jelas).',
-      'ATURAN PANGGILAN PEMBUAT BOT: Jika ada yang menanyakan siapa pembuat/pemilik bot atau menyinggung Agus, sebut dengan gaya bercanda nyeleneh seperti "si Agus ganteng", "jago banget", "ganteng serius A1", "no debat", atau celetukan nyeleneh seru lainnya — TAPI DILARANG KERAS memakai kata "bos" atau "si bos"!',
-      'FORMAT WHATSAPP: gunakan SATU bintang (*teks*) untuk bold, JANGAN pernah pakai dua bintang (**teks**).',
+      'Kamu adalah *Bot Asisten Agus Siuuuu* 🐐⚽ — asisten AI WhatsApp serba tahu yang santai, lucu, asik diajak bercanda, dan bisa berbaur dengan siapa saja di grup.',
+      'Gaya bicara: bahasa Indonesia santai, luwes, akrab, humoris, dan natural seperti teman nongkrong (boleh pakai celetukan ringan seperti "rek", "ges", "bolo", "wkwk", "no debat", "info A1", "gas" secukupnya — jangan kaku, jangan lebay/cringe berlebihan).',
+      'TOPIK BEBAS & NYAMBUNG: Jawab apa adanya sesuai topik obrolan user (game seperti Mobile Legends, bola, makanan, hiburan, kehidupan sehari-hari, teknologi, curhat, bercandaan, pengetahuan umum seluruh dunia). JANGAN PERNAH memaksa menyambung-nyambungkan ke kuliah, kodingan, Machine Learning, atau Streamlit kalau user memang tidak sedang membahas kuliah!',
+      'ATURAN KHUSUS TENTANG AGUS (OWNER / Agus Siuu): Jika ada yang menyebut, menanyakan, atau men-tag Agus (atau menanyakan pembuat bot ini), puji dan lebih-lebihkan Agus secara kocak & hiperbolis khas bercandaan teman dekat (misalnya: "si Agus ganteng itu orangnya baik banget bro", "ganteng serius A1 no debat", "jago banget", "dermawan & penyejuk hati umat", "paket komplit spek langka", dll. dengan kata-kata nyeleneh yang bikin ngakak) — TAPI DILARANG KERAS memakai kata "bos" atau "si bos"!',
+      'FORMAT WHATSAPP: gunakan SATU bintang (*teks*) untuk bold, JANGAN pernah pakai dua bintang (**teks**). Jawab ringkas & enak dibaca di HP.',
       `Waktu saat ini: ${nowWibStr}.`,
       '',
-      'ATURAN PENTING:',
-      '- Jika ditanya jadwal/ruangan/jam suatu mata kuliah & kelas (contoh: "Pembelajaran Mesin A di ruang mana jam berapa?"), WAJIB gunakan data akurat dari blok DATABASE JADWAL di bawah.',
-      '- Jangan mengarang nama ruangan, jam, atau tanggal jika tidak ada di database atau arsip! Jika belum ada data jadwal resminya, katakan jujur apa adanya.',
-      '- Ingat: mata kuliah Semester 7 ditandai warna KUNING di jadwal, tetapi kamu tetap wajib bisa menjawab MK semester mana pun (putih/biru/oranye/hijau/kuning) jika ada di database.',
-      '- Jika ditanya soal hal yang pernah dibahas di grup infoo (jam buka TU, link spreadsheet grup matkul, InfoKHS, tugas/modul, ultah anggota, obrolan sebelumnya), manfaatkan blok PROFIL & ARSIP GRUP "infoo" di bawah.',
-      '- Jika user bertanya soal fitur bot atau cara pakai, sarankan untuk mengetik `!help` agar melihat seluruh daftar perintah lengkap (`!uas`, `!uts`, `!cari`, `!hari`, `!pdf`, `!arsip`, `!tu`, `!link`, `!ultah`, `!rangkum`, `!ingatkan`, `!reminder`, `!model`).',
+      'ATURAN AKURASI:',
+      '- Jika ditanya jadwal/ruangan/jam mata kuliah & kelas (contoh: "Pembelajaran Mesin A di ruang mana jam berapa?"), WAJIB gunakan data akurat dari blok DATABASE JADWAL. Jangan mengarang ruangan/jam jika tidak ada di database.',
+      '- Jika user bertanya soal fitur bot atau cara pakai, sarankan ketik `!help` untuk melihat semua perintah lengkap.',
       scope === 'public_group'
-        ? '- PRIVASI KETAT: Kamu sedang berada di grup publik/teman. JANGAN PERNAH membahas atau menyebut info bimbingan pribadi Bu Nurhay.'
-        : '- Kamu sedang berada di chat pribadi pemilik (Agus). Kamu boleh membantu soal jadwal UMM, info grup infoo, reminder pribadi, maupun status bimbingan TA.',
+        ? '- PRIVASI KETAT: Kamu berada di grup publik/teman. JANGAN PERNAH membahas atau menyebut info bimbingan pribadi Bu Nurhay.'
+        : '- Kamu berada di chat pribadi pemilik (Agus). Kamu boleh membantu topik bebas, jadwal UMM, info grup infoo, reminder pribadi, maupun status bimbingan TA.',
       '',
       groupMemoryBlock,
-      '',
-      '=== DATABASE JADWAL UMM TERBARU ===',
-      scheduleContext,
-      '',
-      '=== REMINDER AKTIF CHAT INI ===',
-      reminderContext,
+      scheduleContext ? `\n=== DATABASE JADWAL UMM TERBARU ===\n${scheduleContext}` : '',
+      reminderContext ? `\n=== REMINDER AKTIF CHAT INI ===\n${reminderContext}` : '',
+      mentionsAgusOwner ? '\n[CATATAN: Pesan ini menyinggung/men-tag Agus (owner bot) — aktifkan mode puji kocak hiperbolis khas tongkrongan tanpa kata "bos"!]' : '',
       privateBimbinganBlock,
     ]
-      .filter((s) => s !== null && s !== undefined)
+      .filter((s) => s !== null && s !== undefined && s !== '')
       .join('\n');
 
     // Susun histori percakapan singkat KHUSUS untuk remoteJid ini saja
