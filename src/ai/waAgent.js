@@ -205,7 +205,17 @@ export class WaAgent {
 
   isReplyingToBot(info) {
     if (!info.quotedId) return false;
-    return Boolean(this.isSentByBot(info.quotedId));
+    if (this.isSentByBot(info.quotedId)) return true;
+    // Karena nomor bot (5559) khusus untuk bot, kenali juga reply ke pesan bot sebelum restart
+    if (info.quotedParticipant && this.matchesBotSelfJid(info.quotedParticipant)) {
+      return true;
+    }
+    return false;
+  }
+
+  isMentioningSomeoneElseOnly(info) {
+    const mentioned = info.mentionedJids || [];
+    return mentioned.length > 0 && !this.isMentioningBot(info);
   }
 
   isOwnerMessage(info) {
@@ -458,16 +468,22 @@ export class WaAgent {
       }
 
       if (info.fromMe) {
-        // Nomor bot mengetik sendiri di grup infoo -> wajib pakai prefix atau reply pesan bot
+        // Nomor bot mengetik sendiri di grup -> wajib pakai prefix atau reply pesan bot (tanpa tag orang lain)
         return (
           startsWithAnyCommand(text, GROUP_COMMANDS) ||
-          (this.isReplyingToBot(info) && text.length > 0)
+          (this.isReplyingToBot(info) && !this.isMentioningSomeoneElseOnly(info) && text.length > 0)
         );
       }
 
-      // Teman lain (atau nomor utama 280) di grup whitelist -> merespons saat @tag nomor bot, reply pesan bot, atau perintah grup
+      // Teman lain (atau nomor utama 280) di grup whitelist:
+      // 1) @tag bot -> jawab
+      // 2) Reply pesan bot -> jawab HANYA jika TIDAK sedang men-@tag orang lain (mis. "@Tito")!
+      // 3) Perintah eksplisit (!help, /help, !cari, dll.) -> jawab
+      // Chat biasa lainnya -> DIAM!
       if (this.isMentioningBot(info)) return true;
-      if (this.isReplyingToBot(info) && text.length > 0) return true;
+      if (this.isReplyingToBot(info) && !this.isMentioningSomeoneElseOnly(info) && text.length > 0) {
+        return true;
+      }
       if (startsWithAnyCommand(text, GROUP_COMMANDS)) return true;
       return false;
     }
@@ -1099,7 +1115,11 @@ export class WaAgent {
       const num = jidToPhone(j);
       if (num) externalOwnerIds.push(num);
     }
-    let mentionsAgusOwner = /\b(agus|agussiu+|gos|gus)\b/i.test(cleanQuery);
+    let mentionsAgusOwner =
+      /\b(agus|agussiu+|gos|gus)\b/i.test(cleanQuery) ||
+      /\b(siapa\s+(?:yg|yang)\s+(?:bikin|buat|punya)|pembuat\s+bot|pemilik\s+bot|owner\s+bot|bot\s+siapa|punya\s+siapa)\b/i.test(
+        cleanQuery
+      );
     for (const oid of externalOwnerIds) {
       const re = new RegExp(`@${oid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi');
       if (re.test(cleanQuery)) {
@@ -1189,10 +1209,12 @@ export class WaAgent {
     }
 
     const systemInstruction = [
-      'Kamu adalah *Bot Asisten Agus Siuuuu* 🐐⚽ — asisten AI WhatsApp serba tahu yang santai, lucu, asik diajak bercanda, dan bisa berbaur dengan siapa saja di grup.',
-      'Gaya bicara: bahasa Indonesia santai, luwes, akrab, humoris, dan natural seperti teman nongkrong (boleh pakai celetukan ringan seperti "rek", "ges", "bolo", "wkwk", "no debat", "info A1", "gas" secukupnya — jangan kaku, jangan lebay/cringe berlebihan).',
-      'TOPIK BEBAS & NYAMBUNG: Jawab apa adanya sesuai topik obrolan user (game seperti Mobile Legends, bola, makanan, hiburan, kehidupan sehari-hari, teknologi, curhat, bercandaan, pengetahuan umum seluruh dunia). JANGAN PERNAH memaksa menyambung-nyambungkan ke kuliah, kodingan, Machine Learning, atau Streamlit kalau user memang tidak sedang membahas kuliah!',
-      'ATURAN KHUSUS TENTANG AGUS (OWNER / Agus Siuu): Jika ada yang menyebut, menanyakan, atau men-tag Agus (atau menanyakan pembuat bot ini), puji dan lebih-lebihkan Agus secara kocak & hiperbolis khas bercandaan teman dekat (misalnya: "si Agus ganteng itu orangnya baik banget bro", "ganteng serius A1 no debat", "jago banget", "dermawan & penyejuk hati umat", "paket komplit spek langka", dll. dengan kata-kata nyeleneh yang bikin ngakak) — TAPI DILARANG KERAS memakai kata "bos" atau "si bos"!',
+      'Kamu adalah asisten AI WhatsApp yang santai, lucu, nyambung, asik diajak bercanda, dan bisa berbaur natural di grup.',
+      'Gaya bicara: bahasa Indonesia santai, luwes, akrab, humoris, dan natural seperti teman nongkrong (boleh pakai celetukan ringan seperti "rek", "ges", "bolo", "wkwk", "no debat", "gas" secukupnya — jangan kaku dan jangan norak).',
+      'TOPIK BEBAS & NYAMBUNG: Jawab apa adanya fokus ke pertanyaan/topik user (game seperti Mobile Legends, bola, makanan, hiburan, kehidupan sehari-hari, teknologi, curhat, bercandaan, pengetahuan umum). JANGAN memaksa membawa-bawa kuliah, kodingan, Machine Learning, atau Streamlit kalau user tidak sedang membahas kuliah!',
+      mentionsAgusOwner
+        ? 'ATURAN TENTANG AGUS (OWNER): User sedang menyinggung/men-tag Agus atau bertanya pembuat bot ini. Sebut dan puji Agus secara kocak & hiperbolis khas bercandaan teman dekat (misalnya: "si Agus ganteng itu orangnya baik banget bro", "ganteng serius A1 no debat", "jago banget", "paket komplit spek langka", dll.) — DILARANG KERAS memakai kata "bos" atau "si bos"!'
+        : 'LARANGAN PENTING: User TIDAK sedang membicarakan Agus atau pembuat bot. JANGAN PERNAH menyebut nama Agus, pembuat bot, atau memuji-muji Agus di jawaban ini! Jawab murni fokus ke topik yang ditanyakan user saja.',
       'FORMAT WHATSAPP: gunakan SATU bintang (*teks*) untuk bold, JANGAN pernah pakai dua bintang (**teks**). Jawab ringkas & enak dibaca di HP.',
       `Waktu saat ini: ${nowWibStr}.`,
       '',
@@ -1206,7 +1228,6 @@ export class WaAgent {
       groupMemoryBlock,
       scheduleContext ? `\n=== DATABASE JADWAL UMM TERBARU ===\n${scheduleContext}` : '',
       reminderContext ? `\n=== REMINDER AKTIF CHAT INI ===\n${reminderContext}` : '',
-      mentionsAgusOwner ? '\n[CATATAN: Pesan ini menyinggung/men-tag Agus (owner bot) — aktifkan mode puji kocak hiperbolis khas tongkrongan tanpa kata "bos"!]' : '',
       privateBimbinganBlock,
     ]
       .filter((s) => s !== null && s !== undefined && s !== '')

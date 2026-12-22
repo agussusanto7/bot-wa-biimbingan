@@ -865,6 +865,56 @@ try {
     assert.equal(aiRequests.length, 2);
     assert.equal(aiRequests[1].contents[0].parts[1].inlineData.mimeType, 'image/webp');
     assert.match(aiRequests[1].contents[0].parts[0].text, /STIKER WA/);
+
+    // (e) Chat biasa (tidak tag bot & tidak reply bot) -> WAJIB DIAM!
+    const casualIgnored = await agent.handleMessage({
+      id: 'v-casual',
+      remoteJid: 'ronaldo-goat@g.us',
+      fromMe: false,
+      participant: 'bayu@s.whatsapp.net',
+      pushName: 'Bayu',
+      text: 'ngelamak',
+      mentionedJids: [],
+    });
+    assert.equal(casualIgnored, false);
+
+    // (f) Reply pesan bot TAPI isinya men-tag orang lain (@Tito, bukan bot) -> WAJIB DIAM!
+    const replyTagOtherIgnored = await agent.handleMessage({
+      id: 'v-reply-other',
+      remoteJid: 'ronaldo-goat@g.us',
+      fromMe: false,
+      participant: 'bayu@s.whatsapp.net',
+      pushName: 'Bayu',
+      text: '@tito123',
+      quotedId: 'v-1',
+      quotedParticipant: '6280000000002@s.whatsapp.net',
+      mentionedJids: ['tito123@s.whatsapp.net'],
+    });
+    assert.equal(replyTagOtherIgnored, false);
+
+    // (g) Pertanyaan biasa tanpa menyebut Agus -> prompt MELARANG bawa-bawa nama Agus!
+    await agent.handleMessage({
+      id: 'v-no-agus',
+      remoteJid: 'ronaldo-goat@g.us',
+      fromMe: false,
+      participant: 'bayu@s.whatsapp.net',
+      pushName: 'Bayu',
+      text: '@6280000000002 kamu dapat ilmu ngejokes darimana',
+      mentionedJids: ['6280000000002@s.whatsapp.net'],
+    });
+    assert.match(aiRequests.at(-1).systemInstruction, /JANGAN PERNAH menyebut nama Agus/);
+
+    // (h) Pertanyaan menanyakan pembuat bot -> BARU aktifkan mode puji Agus!
+    await agent.handleMessage({
+      id: 'v-ask-owner',
+      remoteJid: 'ronaldo-goat@g.us',
+      fromMe: false,
+      participant: 'bayu@s.whatsapp.net',
+      pushName: 'Bayu',
+      text: '@6280000000002 siapa yang bikin bot ini?',
+      mentionedJids: ['6280000000002@s.whatsapp.net'],
+    });
+    assert.match(aiRequests.at(-1).systemInstruction, /ATURAN TENTANG AGUS/);
   });
 
   console.log(`\nALL ${passed} AGENT & SCHEDULE TESTS PASSED!`);
