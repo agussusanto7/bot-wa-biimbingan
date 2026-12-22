@@ -81,7 +81,9 @@ async function main() {
     team: config.team.map((m) => m.display),
   });
 
-  const sessionStore = new SessionStore();
+  // Pisahkan file state antara TEST dan PROD agar testing tidak pernah mengganggu sesi PROD!
+  const statePath = path.resolve(process.cwd(), 'data', `state-${config.mode.toLowerCase()}.json`);
+  const sessionStore = new SessionStore(statePath);
   let activeSock = null;
   let targetGroupJid = groupConfig.jid ? normalizeJid(groupConfig.jid) : null;
   let infoGroupJid = assistantCfg.infoGroup?.jid ? normalizeJid(assistantCfg.infoGroup.jid) : null;
@@ -588,6 +590,8 @@ async function main() {
                   parsed: decision.parsed,
                   timestampMs: info.timestampMs,
                   senderJid: info.participant,
+                  groupJid: info.remoteJid,
+                  mode: config.mode,
                 });
                 autoLister.scheduleAttempt({ isCorrection: false, triggerMsgKey: msg.key });
                 break;

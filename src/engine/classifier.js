@@ -52,7 +52,10 @@ export function classifyMessage({
 
   const lower = text.toLowerCase();
   const parsed = parseListMessage(text);
+  const sameGroupAsActive =
+    !activeSession?.groupJid || !info?.remoteJid || activeSession.groupJid === info.remoteJid;
   const matchesActiveHeader =
+    sameGroupAsActive &&
     activeSession?.status &&
     activeSession.status !== 'CLOSED' &&
     parsed.sections.length > 0 &&
@@ -96,10 +99,29 @@ export function classifyMessage({
     return { type: 'IGNORE', reason: 'TRAP_PATTERN' };
   }
 
+  const filledCount = getListProgressScore(parsed);
+  const hasOpeningIntent = OPEN_INTENT_RE.test(text);
+  const hasListStructure =
+    parsed.sections.length > 0 &&
+    (parsed.hasAnySlot || parsed.sections.filter((s) => s.hasExplicitHeader).length >= 2);
+
+  // Jika pengirim trigger mengirim template pembuka KOSONG baru (0 nama terisi + kalimat buka bimbingan),
+  // SELALU perlakukan sebagai pembukaan sesi baru (OPEN_LIST) — mencegah bentrok antar minggu
+  // saat sesi minggu sebelumnya tidak pernah mendapat pesan "CLOSED".
+  const isFreshEmptyReopen =
+    isAllowedTriggerSender &&
+    hasOpeningIntent &&
+    hasListStructure &&
+    filledCount === 0 &&
+    isFreshOpeningTemplate(parsed);
+
+  if (isFreshEmptyReopen) {
+    return { type: 'OPEN_LIST', parsed };
+  }
+
   // Di mode TEST, satu akun (Agus siuu Bot) bisa mensimulasikan dosen DAN mahasiswa.
   // Jika pesan cocok dengan header sesi aktif dan berisi lebih banyak nama (atau merupakan edit list),
   // prioritaskan sebagai LIST_UPDATE agar tidak memicu sesi baru!
-  const filledCount = getListProgressScore(parsed);
   if (matchesActiveHeader && parsed.hasAnySlot) {
     if (!isAllowedTriggerSender) {
       return { type: 'LIST_UPDATE', parsed };
@@ -107,7 +129,7 @@ export function classifyMessage({
     if (isTestMode && filledCount > 0) {
       return { type: 'LIST_UPDATE', parsed };
     }
-    // Di PROD, jika dosen sendiri mengirim ulang list (contoh: Sep 23 memisahkan Kamis/Jumat atau menaruh FULL),
+    // Di PROD, jika dosen sendiri mengirim ulang list yang sudah terisi (contoh: Sep 23 memisahkan Kamis/Jumat atau menaruh FULL),
     // treat sebagai LIST_UPDATE yang punya prioritas tinggi (koreksi resmi dosen!).
     if (!isTestMode && activeSession.status !== 'IDLE') {
       return { type: 'LECTURER_LIST_UPDATE', parsed };
@@ -115,11 +137,6 @@ export function classifyMessage({
   }
 
   // Cek apakah ini pembukaan list bimbingan baru
-  const hasOpeningIntent = OPEN_INTENT_RE.test(text);
-  const hasListStructure =
-    parsed.sections.length > 0 &&
-    (parsed.hasAnySlot || parsed.sections.filter((s) => s.hasExplicitHeader).length >= 2);
-
   if (isAllowedTriggerSender && hasOpeningIntent && hasListStructure && isFreshOpeningTemplate(parsed)) {
     return { type: 'OPEN_LIST', parsed };
   }
@@ -127,6 +144,7 @@ export function classifyMessage({
   // Update list dari anggota lain walau header sedikit terpotong (fallback: punya >=2 slot dan mirip sesi aktif)
   if (
     !isAllowedTriggerSender &&
+    sameGroupAsActive &&
     activeSession &&
     activeSession.status !== 'CLOSED' &&
     parsed.hasAnySlot &&

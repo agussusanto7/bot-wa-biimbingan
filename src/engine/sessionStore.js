@@ -46,10 +46,12 @@ export class SessionStore {
     return this.state.activeSession;
   }
 
-  openSession({ msgId, parsed, timestampMs, senderJid }) {
+  openSession({ msgId, parsed, timestampMs, senderJid, groupJid = null, mode = null }) {
     if (this.state.activeSession) {
       this.state.history.push({
         id: this.state.activeSession.id,
+        groupJid: this.state.activeSession.groupJid || null,
+        mode: this.state.activeSession.mode || null,
         status: this.state.activeSession.status,
         openedAt: this.state.activeSession.openedAt,
         submittedAt: this.state.activeSession.submittedAt,
@@ -61,6 +63,8 @@ export class SessionStore {
 
     const session = {
       id: `${msgId || 'sess'}_${timestampMs}`,
+      groupJid,
+      mode,
       triggerMsgId: msgId,
       openedBy: senderJid,
       openedAt: timestampMs,

@@ -585,7 +585,57 @@ console.log('PASS  22c-d. Opsi 2 respects trusted editor (280/team) & never re-a
 
 opt2Lister.cancelPending('TEST_DONE');
 
+// 23. Isolasi grup & sesi minggu baru di PROD (tidak bentrok dengan sesi TEST / minggu lalu)
+const prodOpenSameWording = `Assalamualaikum.\nSaya buka bimbingan hr Kamis pkl. 09.00 - 11.00 wib (kuota maks untuk 10 orang):\n\n1.`;
+const prodParsed = parseListMessage(prodOpenSameWording);
+
+// 23a. Sesi lama dari grup TEST berbeda groupJid -> pesan di grup PROD harus OPEN_LIST baru!
+const clsDiffGroup = classifyMessage({
+  info: makeInfo(prodOpenSameWording, { remoteJid: 'grup-bu-nurhay@g.us' }),
+  isAllowedTriggerSender: true,
+  isTestMode: false,
+  activeSession: {
+    groupJid: 'grup-bot-wa-test@g.us',
+    status: 'VERIFIED',
+    headerFingerprint: prodParsed.headerFingerprint,
+  },
+  team,
+});
+assert.equal(clsDiffGroup.type, 'OPEN_LIST');
+console.log('PASS  23a. Different groupJid (TEST vs PROD) always starts fresh OPEN_LIST');
+
+// 23b. Minggu berikutnya di grup PROD sama, sesi lama masih VERIFIED (lupa CLOSED), dosen kirim template kosong baru "1." -> OPEN_LIST baru!
+const clsNextWeek = classifyMessage({
+  info: makeInfo(prodOpenSameWording, { remoteJid: 'grup-bu-nurhay@g.us' }),
+  isAllowedTriggerSender: true,
+  isTestMode: false,
+  activeSession: {
+    groupJid: 'grup-bu-nurhay@g.us',
+    status: 'VERIFIED',
+    headerFingerprint: prodParsed.headerFingerprint,
+  },
+  team,
+});
+assert.equal(clsNextWeek.type, 'OPEN_LIST');
+console.log('PASS  23b. Fresh empty opening template in PROD opens new session even if last week was not CLOSED');
+
+// 23c. Di minggu yang sama, dosen kirim ulang list yang SUDAH TERISI -> tetap LECTURER_LIST_UPDATE!
+const lecturerFilledUpdate = `Assalamualaikum.\nSaya buka bimbingan hr Kamis pkl. 09.00 - 11.00 wib (kuota maks untuk 10 orang):\n\n1. Syifa\n2. Nurul`;
+const clsLectUpdate = classifyMessage({
+  info: makeInfo(lecturerFilledUpdate, { remoteJid: 'grup-bu-nurhay@g.us' }),
+  isAllowedTriggerSender: true,
+  isTestMode: false,
+  activeSession: {
+    groupJid: 'grup-bu-nurhay@g.us',
+    status: 'SUBMITTED',
+    headerFingerprint: prodParsed.headerFingerprint,
+  },
+  team,
+});
+assert.equal(clsLectUpdate.type, 'LECTURER_LIST_UPDATE');
+console.log('PASS  23c. Filled lecturer resend still classifies as LECTURER_LIST_UPDATE');
+
 if (fs.existsSync(tmpState)) fs.unlinkSync(tmpState);
-passed += 7;
+passed += 10;
 
 console.log(`\nALL ${passed} TESTS PASSED!`);
