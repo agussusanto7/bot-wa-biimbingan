@@ -5,5 +5,8 @@ logs/
 config.json
 chat.md
 chat.txt
+_chat.txt
+*_chat*.txt
+*_chat*.md
 .env
 *.log

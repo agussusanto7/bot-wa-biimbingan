@@ -93,7 +93,8 @@
       }
     ],
     "replyCooldownSeconds": 3,
-    "historyLimit": 10,
+    "historyLimit": 25,
+    "suggestHelpOnMention": true,
     "showModelFooter": false,
     "signatureFooter": {
       "enabled": false,

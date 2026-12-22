@@ -1,20 +1,43 @@
+import fs from 'node:fs';
 import { normalizeJid, jidToPhone } from '../wa/messageUtils.js';
 import { formatSemester7Summary, detectScheduleType } from '../services/scheduleManager.js';
 import { parseIndonesianReminder, formatWibDateTime } from '../services/reminderStore.js';
 import { logger } from '../utils/logger.js';
 
-const GROUP_PREFIXES = ['!bot', '!ai', '!uas', '!uts', '!jadwal', '!ingatkan', '!reminder', '!model', '!help'];
-const OWNER_PREFIXES = [
-  ...GROUP_PREFIXES,
-  '!bimbingan',
-  '!update-uas',
-  '!update-uts',
-  '!watch-url',
+const GROUP_COMMANDS = [
+  'bot', 'ai', 'uas', 'uts', 'smt7', 'jadwal', 'cari', 'hari', 'pdf',
+  'arsip', 'tu', 'link', 'ultah', 'rangkum',
+  'ingatkan', 'remind', 'reminder', 'reminders',
+  'model', 'models', 'help', 'menu',
+];
+const OWNER_COMMANDS = [
+  ...GROUP_COMMANDS,
+  'bimbingan', 'update-uas', 'update-uts', 'watch-url',
 ];
 
-function startsWithAny(text, prefixes) {
-  const low = String(text || '').trim().toLowerCase();
-  return prefixes.some((p) => low === p || low.startsWith(`${p} `) || low.startsWith(`${p}\n`));
+function extractCommand(text = '', allowedCommands = GROUP_COMMANDS) {
+  const trimmed = String(text || '').trim();
+  const match = trimmed.match(/^[!/]([a-z0-9-]+)(?:\s+([\s\S]*))?$/i);
+  if (!match) return null;
+  const cmd = match[1].toLowerCase();
+  if (!allowedCommands.includes(cmd)) return null;
+  return { cmd, arg: (match[2] || '').trim() };
+}
+
+function startsWithAnyCommand(text, allowedCommands) {
+  return Boolean(extractCommand(text, allowedCommands));
+}
+
+function isSimpleGreetingOrMenuTrigger(text = '') {
+  const clean = String(text || '')
+    .toLowerCase()
+    .replace(/[!?.~,]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return true;
+  return /^(p+|hai+|halo+|hello+|helo+|hi+|oy+|woy+|tes+|test+|ping|bot|menu|fitur|bisa\s+apa(\s+aja)?|fiturnya\s+apa(\s+aja)?|caranya\s+gimana)$/.test(
+    clean
+  );
 }
 
 function stripOwnMention(text = '', botPhones = []) {
@@ -326,16 +349,16 @@ export class WaAgent {
       }
 
       // Jika nomor bot (5559) mengetik manual di room DM dengan 280 (fromMe: true),
-      // hanya respons jika pakai prefix '!' atau kirim PDF jadwal agar tidak mengganggu balasan manual.
+      // hanya respons jika pakai prefix '!'/'/' atau kirim PDF jadwal agar tidak mengganggu balasan manual.
       if (info.fromMe) {
-        if (startsWithAny(text, OWNER_PREFIXES)) return true;
+        if (startsWithAnyCommand(text, OWNER_COMMANDS)) return true;
         if (isPdfDoc && this.looksLikeScheduleUpload(info)) return true;
         return false;
       }
 
       // Pesan masuk dari nomor utama Anda (280) ke bot (5559):
-      // Boleh perintah '!', PDF jadwal, reply, ATAU chat bebas natural langsung!
-      if (startsWithAny(text, OWNER_PREFIXES)) return true;
+      // Boleh perintah '!'/'/', PDF jadwal, reply, ATAU chat bebas natural langsung!
+      if (startsWithAnyCommand(text, OWNER_COMMANDS)) return true;
       if (isPdfDoc && this.looksLikeScheduleUpload(info)) return true;
       if (this.config.assistant?.allowNaturalChatInOwnerDm !== false && text.length > 0) {
         return true;
@@ -346,8 +369,8 @@ export class WaAgent {
 
     if (scope === 'owner_self_dm') {
       // Di chat "Pesan ke diri sendiri" milik nomor bot (5559) yang sering dipakai catatan pribadi,
-      // bot HANYA merespons jika pakai prefix '!', PDF jadwal, atau reply pesan bot.
-      if (startsWithAny(text, OWNER_PREFIXES)) return true;
+      // bot HANYA merespons jika pakai prefix '!'/'/', PDF jadwal, atau reply pesan bot.
+      if (startsWithAnyCommand(text, OWNER_COMMANDS)) return true;
       if (isPdfDoc && this.looksLikeScheduleUpload(info)) return true;
       if (this.isReplyingToBot(info) && text.length > 0) return true;
       return false;
@@ -373,19 +396,26 @@ export class WaAgent {
       }
 
       // PDF jadwal dari owner (280 maupun 5559) di grup whitelist dengan caption !update-uas / !update-uts
-      if (isPdfDoc && this.isOwnerMessage(info) && startsWithAny(text, ['!update-uas', '!update-uts'])) {
+      if (
+        isPdfDoc &&
+        this.isOwnerMessage(info) &&
+        startsWithAnyCommand(text, ['update-uas', 'update-uts'])
+      ) {
         return true;
       }
 
       if (info.fromMe) {
         // Nomor bot mengetik sendiri di grup infoo -> wajib pakai prefix atau reply pesan bot
-        return startsWithAny(text, GROUP_PREFIXES) || (this.isReplyingToBot(info) && text.length > 0);
+        return (
+          startsWithAnyCommand(text, GROUP_COMMANDS) ||
+          (this.isReplyingToBot(info) && text.length > 0)
+        );
       }
 
       // Teman lain (atau nomor utama 280) di grup whitelist -> merespons saat @tag nomor bot, reply pesan bot, atau perintah grup
       if (this.isMentioningBot(info)) return true;
       if (this.isReplyingToBot(info) && text.length > 0) return true;
-      if (startsWithAny(text, GROUP_PREFIXES)) return true;
+      if (startsWithAnyCommand(text, GROUP_COMMANDS)) return true;
       return false;
     }
 
@@ -395,7 +425,7 @@ export class WaAgent {
   looksLikeScheduleUpload(info) {
     const caption = (info.text || '').toLowerCase();
     const fname = (info.documentFileName || '').toLowerCase();
-    if (startsWithAny(caption, ['!update-uas', '!update-uts'])) return true;
+    if (startsWithAnyCommand(caption, ['update-uas', 'update-uts'])) return true;
     return /jadwal/.test(fname) && /(uts|uas)/.test(fname);
   }
 
@@ -504,43 +534,88 @@ export class WaAgent {
     await this.replyWithTyping(info.remoteJid, statusMsg, info.raw);
   }
 
-  async handleDeterministicCommands(info, scope, text) {
-    const low = text.toLowerCase();
+  buildHelpMenu(scope) {
+    const lines = [
+      '🐐 *Selamat datang di Bot Asisten Agus Siuuuu* ⚽',
+      '',
+      'Bot pribadi buatan Agus untuk bantu cek jadwal & ruangan UTS/UAS, cari arsip obrolan grup, rangkum chat, pengingat otomatis, hingga tanya-jawab AI.',
+      '_(Semua perintah bisa memakai awalan `!` atau `/`)_',
+      '',
+      '📋 *Perintah yang tersedia:*',
+      '',
+      '*Jadwal UTS & UAS UMM*',
+      '`!uas` — Rangkuman MK Semester 7 (kuning) UAS terbaru',
+      '`!uts` — Rangkuman MK Semester 7 (kuning) UTS terbaru',
+      '`!cari` Pembelajaran Mesin A — Cek ruangan, hari & jam MK apa pun',
+      '`!hari` Kamis — Lihat semua jadwal ujian di hari tertentu',
+      '`!pdf` uas / uts — Kirim ulang file PDF jadwal resmi terbaru',
+      '`!smt7` — Daftar cepat semua MK Semester 7 (warna kuning)',
+      '',
+      '*Info Kuliah & Arsip Grup*',
+      '`!arsip` modul 3 — Cari obrolan / dokumen di arsip grup infoo',
+      '`!tu` — Jam buka TU & Ruang Dosen Informatika UMM',
+      '`!link` — Kumpulan link penting (InfoKHS, Sheet Matkul, Web Jadwal)',
+      '`!ultah` — Daftar ulang tahun anak-anak grup infoo',
+      '',
+      '*Pengingat (Reminder)*',
+      '`!ingatkan` besok jam 08.00 bawa KTM — Buat pengingat otomatis',
+      '`!reminder` — Lihat daftar pengingat aktif di chat ini',
+      '`!reminder hapus` 1 — Batalkan pengingat berdasarkan nomor',
+      '',
+      '*AI Agent & Sistem*',
+      '`@tag bot` <pertanyaan> — Tanya bebas ke AI (bisa juga reply pesan bot)',
+      '`!bot` <pertanyaan> — Tanya AI lewat prefix',
+      '`!rangkum` 15 — Minta AI merangkum obrolan terakhir di grup ini',
+      '`!model` — Cek status & cooldown semua model AI fallback',
+      '`!help` — Tampilkan daftar fitur lengkap ini',
+    ];
 
-    // !help
-    if (low === '!help' || low === '!bot help') {
-      const lines = [
-        '🤖 *Menu Bot Asisten WA*',
-        '• *@tag bot* + pertanyaan apa saja → jawab otomatis pakai AI Agent',
-        '• Contoh tanya jadwal: *@tag Pembelajaran Mesin A di ruang mana jam berapa?*',
-        '• `!uas` / `!uts` → tampilkan rangkuman MK Semester 7 (kuning) terbaru',
-        '• `!ingatkan <waktu> <pesan>` → buat pengingat (contoh: `!ingatkan besok jam 08.00 bawa kartu ujian`)',
-        '• `!reminder` → lihat daftar pengingat aktif di chat ini',
-        '• `!reminder hapus <nomor>` → batalkan pengingat',
-        '• `!model` → cek status kuota/cooldown semua model AI fallback',
-      ];
-      if (this.isOwnerScope(scope)) {
-        lines.push('');
-        lines.push('🔒 *Perintah Khusus Owner (Aktif di DM 280 & Self-Chat 5559):*');
-        lines.push('• `!bimbingan` → cek status sesi bimbingan Bu Nurhay terakhir');
-        lines.push('• Kirim file PDF jadwal + caption `!update-uas` / `!update-uts` → parse semua MK, deteksi kuning Smt 7, hitung diff, dan kirim rangkuman ke grup *infoo*');
-        lines.push('• `!watch-url <link Google Drive / PDF publik>` → pantau link jadwal non-Cloudflare secara otomatis');
-        if (scope === 'owner_dm') {
-          lines.push('• Di chat pribadi ini, Anda juga bisa langsung tanya/ngobrol bebas tanpa harus mengetik `!bot`.');
-        }
+    if (this.isOwnerScope(scope)) {
+      lines.push('');
+      lines.push('*Khusus Owner (Pribadi)*');
+      lines.push('`!bimbingan` — Cek status sesi bimbingan Bu Nurhay terakhir');
+      lines.push('`!update-uas` / `!update-uts` — Kirim bersama PDF jadwal untuk parse & siarkan ke grup infoo');
+      lines.push('`!watch-url` <link> — Pantau link PDF publik non-Cloudflare (mis. Google Drive)');
+      if (scope === 'owner_dm') {
+        lines.push('_(Di DM ini Anda juga bisa langsung tanya bebas tanpa prefix `!bot`.)_');
       }
-      await this.replyWithTyping(info.remoteJid, lines.join('\n'), info.raw);
+    }
+
+    return lines.join('\n');
+  }
+
+  async handleDeterministicCommands(info, scope, text) {
+    const parsedCmd = extractCommand(text, OWNER_COMMANDS);
+    const low = text.toLowerCase().trim();
+
+    // Jika orang nge-@tag bot kosong atau sekadar nyapa/tanya fitur di grup -> langsung arahkan ke !help!
+    if (!parsedCmd && scope === 'public_group' && this.isMentioningBot(info) && isSimpleGreetingOrMenuTrigger(text)) {
+      const sender = info.pushName || 'rek';
+      await this.replyWithTyping(
+        info.remoteJid,
+        `Halo *${sender}*! 🐐 Bot Asisten *Agus Siuuuu* ⚽ siap bantu cek jadwal UTS/UAS, ruangan MK, arsip grup, pengingat, sampai tanya-jawab AI.\n\nKetik *!help* (atau */help*) untuk melihat semua daftar fitur yang tersedia, atau langsung *@tag* beserta pertanyaanmu!`,
+        info.raw
+      );
       return true;
     }
 
-    // !uas / !uts (tanpa argumen pertanyaan tambahan)
-    if (low === '!uas' || low === '!uts' || low === '!jadwal') {
-      const reqType = low === '!uts' ? 'UTS' : low === '!uas' ? 'UAS' : null;
+    if (!parsedCmd) return false;
+    const { cmd, arg } = parsedCmd;
+
+    // !help / !menu / !bot help
+    if (cmd === 'help' || cmd === 'menu' || (cmd === 'bot' && /^(help|menu)$/i.test(arg))) {
+      await this.replyWithTyping(info.remoteJid, this.buildHelpMenu(scope), info.raw);
+      return true;
+    }
+
+    // !uas / !uts / !smt7 / !jadwal (tanpa argumen pertanyaan tambahan)
+    if (['uas', 'uts', 'smt7', 'jadwal'].includes(cmd) && !arg) {
+      const reqType = cmd === 'uts' ? 'UTS' : cmd === 'uas' ? 'UAS' : null;
       const sc = this.scheduleManager.getSchedule(reqType);
       if (!sc) {
         const msg = this.isOwnerScope(scope)
           ? `Belum ada file PDF jadwal ${reqType || 'UTS/UAS'} tersimpan.\nKirim file PDF-nya ke chat ini dengan caption \`!update-${(reqType || 'uas').toLowerCase()}\` atau simpan ke folder \`data/schedules/inbox/\`.`
-          : `Belum ada data jadwal ${reqType || 'UTS/UAS'} terbaru yang masuk ke bot.`;
+          : `Belum ada data jadwal ${reqType || 'UTS/UAS'} terbaru yang masuk ke bot.\nKetik \`!help\` untuk melihat fitur lainnya.`;
         await this.replyWithTyping(info.remoteJid, msg, info.raw);
         return true;
       }
@@ -548,8 +623,251 @@ export class WaAgent {
       return true;
     }
 
+    // !cari <nama MK> [kelas] -> pencarian cepat 0 token AI
+    if (cmd === 'cari') {
+      if (!arg) {
+        await this.replyWithTyping(
+          info.remoteJid,
+          'Format: `!cari <nama MK> [kelas]`\nContoh:\n• `!cari Pembelajaran Mesin A`\n• `!cari etprof E`\n• `!cari pkpl B1`',
+          info.raw
+        );
+        return true;
+      }
+      const res = this.scheduleManager.searchCourses(arg);
+      if (!res.schedule) {
+        await this.replyWithTyping(
+          info.remoteJid,
+          'Belum ada file PDF jadwal UTS/UAS di database bot. Owner bisa kirim PDF-nya dengan `!update-uas` / `!update-uts`.',
+          info.raw
+        );
+        return true;
+      }
+      if (res.matches.length === 0) {
+        await this.replyWithTyping(
+          info.remoteJid,
+          `Tidak ditemukan MK yang cocok dengan *"${arg}"* pada ${res.schedule.title} (v${res.schedule.version}).\nCoba cek nama MK lengkapnya atau ketik \`!pdf\` untuk melihat file aslinya.`,
+          info.raw
+        );
+        return true;
+      }
+      const lines = [
+        `🔎 *Hasil Pencarian Jadwal (${res.schedule.type} v${res.schedule.version}${res.requestedClass ? ` · Kelas ${res.requestedClass}` : ''})*`,
+      ];
+      for (const m of res.matches.slice(0, 5)) {
+        const e = m.entry;
+        const badge = e.isSemester7 ? '🟡 Smt 7' : `⚪ ${e.color || 'Umum'}`;
+        lines.push('');
+        lines.push(`📚 *${e.course}* (${badge})`);
+        lines.push(`📅 ${e.day || '-'}, ${e.date || '-'} · ⏰ ${e.time || '-'}${e.session ? ` (Sesi ${e.session})` : ''}`);
+        const roomsToShow = m.matchingRooms.length > 0 ? m.matchingRooms : e.rooms;
+        if (roomsToShow.length > 0) {
+          lines.push(`🏫 ${roomsToShow.map((r) => `*${r.room}* [${r.classes}]`).join(' | ')}`);
+        } else {
+          lines.push('🏫 _(Ruangan belum tercantum — cek PDF)_');
+        }
+        if (res.requestedClass && m.matchingRooms.length === 0 && e.rooms.length > 0) {
+          lines.push(`⚠️ Kelas *${res.requestedClass}* tidak tercatat khusus di baris ini; semua ruang MK ditampilkan di atas.`);
+        }
+      }
+      await this.replyWithTyping(info.remoteJid, lines.join('\n'), info.raw);
+      return true;
+    }
+
+    // !hari <senin/selasa/rabu/kamis/jumat>
+    if (cmd === 'hari') {
+      const sc = this.scheduleManager.getSchedule();
+      if (!sc) {
+        await this.replyWithTyping(info.remoteJid, 'Belum ada data jadwal UTS/UAS yang tersimpan di bot.', info.raw);
+        return true;
+      }
+      if (!arg) {
+        await this.replyWithTyping(info.remoteJid, 'Format: `!hari <senin|selasa|rabu|kamis|jumat>`\nContoh: `!hari kamis`', info.raw);
+        return true;
+      }
+      const needle = arg.toLowerCase().replace("'", '');
+      const dayEntries = (sc.entries || []).filter((e) =>
+        String(e.day || '').toLowerCase().replace("'", '').includes(needle)
+      );
+      if (dayEntries.length === 0) {
+        await this.replyWithTyping(
+          info.remoteJid,
+          `Tidak ditemukan jadwal ujian untuk hari *"${arg}"* pada ${sc.title} (v${sc.version}).`,
+          info.raw
+        );
+        return true;
+      }
+      const smt7Only = dayEntries.filter((e) => e.isSemester7);
+      const others = dayEntries.filter((e) => !e.isSemester7);
+      const lines = [
+        `📅 *Jadwal ${sc.type} Hari ${dayEntries[0].day} (${dayEntries[0].date || '-'}) — v${sc.version}*`,
+      ];
+      if (smt7Only.length > 0) {
+        lines.push('');
+        lines.push(`🟡 *MK Semester 7 (${smt7Only.length} MK):*`);
+        for (const e of smt7Only) {
+          lines.push(`• *${e.course}* — ⏰ ${e.time} (Sesi ${e.session})`);
+          if (e.rooms.length > 0) {
+            lines.push(`  🏫 ${e.rooms.map((r) => `${r.classes} → ${r.room}`).join(' | ')}`);
+          }
+        }
+      }
+      if (others.length > 0) {
+        lines.push('');
+        lines.push(`📚 *MK Lainnya (${others.length} MK):*`);
+        for (const e of others.slice(0, 15)) {
+          lines.push(`• ${e.course} — ⏰ ${e.time} (Sesi ${e.session})`);
+        }
+        if (others.length > 15) {
+          lines.push(`_...dan ${others.length - 15} MK lainnya. Gunakan \`!cari <nama MK> <kelas>\` untuk detail ruangan._`);
+        }
+      }
+      await this.replyWithTyping(info.remoteJid, lines.join('\n'), info.raw);
+      return true;
+    }
+
+    // !pdf [uas|uts] -> kirim ulang file PDF jadwal tersimpan
+    if (cmd === 'pdf') {
+      const reqType = /uts/i.test(arg) ? 'UTS' : /uas/i.test(arg) ? 'UAS' : null;
+      const sc = this.scheduleManager.getSchedule(reqType);
+      if (!sc || !sc.filePath || !fs.existsSync(sc.filePath)) {
+        await this.replyWithTyping(
+          info.remoteJid,
+          `File PDF jadwal ${reqType || 'UTS/UAS'} belum tersedia di penyimpanan bot.`,
+          info.raw
+        );
+        return true;
+      }
+      if (this.config.assistant?.dryRun) {
+        await this.replyWithTyping(info.remoteJid, `[DRY-RUN PDF] ${sc.fileName} (${sc.title} v${sc.version})`, info.raw);
+        return true;
+      }
+      const buf = fs.readFileSync(sc.filePath);
+      await this.sendDocument(info.remoteJid, {
+        buffer: buf,
+        fileName: sc.fileName || `Jadwal-${sc.type}-v${sc.version}.pdf`,
+        mimetype: 'application/pdf',
+        caption: `📎 *${sc.title} (v${sc.version})*\nUpdate: ${formatWibDateTime(Date.parse(sc.updatedAt) || Date.now())}`,
+      });
+      return true;
+    }
+
+    // !tu -> Info jam buka TU Informatika UMM
+    if (cmd === 'tu') {
+      await this.replyWithTyping(
+        info.remoteJid,
+        [
+          '🏢 *Info TU & Ruang Dosen Informatika UMM*',
+          '• Ruangan biasanya dibuka petugas kebersihan sekitar *06.45 WIB*',
+          '• Staf TU mulai hadir jam *07.00 WIB*',
+          '• Senin – Jumat: buka sampai sore',
+          '• Sabtu: setengah hari',
+        ].join('\n'),
+        info.raw
+      );
+      return true;
+    }
+
+    // !link -> Kumpulan link penting kuliah
+    if (cmd === 'link') {
+      const profileLinks = (this.groupMemory?.profile?.campusFacts || []).filter((f) =>
+        /https?:\/\//i.test(f)
+      );
+      const lines = ['🔗 *Link Penting Informatika UMM:*'];
+      if (profileLinks.length > 0) {
+        for (const item of profileLinks) {
+          lines.push(`• ${item}`);
+        }
+      } else {
+        lines.push('• Portal Absen & InfoKHS: https://infokhs.umm.ac.id/');
+        lines.push('• Jadwal Kuliah / UTS / UAS: https://informatika.umm.ac.id/jadwal-kuliah/');
+      }
+      await this.replyWithTyping(info.remoteJid, lines.join('\n'), info.raw);
+      return true;
+    }
+
+    // !ultah -> Daftar ulang tahun anggota grup infoo
+    if (cmd === 'ultah') {
+      const bdays = this.groupMemory?.profile?.birthdays || [];
+      if (bdays.length === 0) {
+        await this.replyWithTyping(info.remoteJid, 'Belum ada data ulang tahun yang tercatat di memori grup.', info.raw);
+        return true;
+      }
+      const lines = ['🎂 *Daftar Ulang Tahun Anak-Anak Grup `infoo`:*'];
+      for (const b of bdays) {
+        lines.push(`• *${b.name}* — ${b.date}`);
+      }
+      await this.replyWithTyping(info.remoteJid, lines.join('\n'), info.raw);
+      return true;
+    }
+
+    // !arsip <kata kunci> -> cari langsung di arsip chat grup infoo (0 token AI)
+    if (cmd === 'arsip') {
+      if (!arg) {
+        await this.replyWithTyping(
+          info.remoteJid,
+          'Format: `!arsip <kata kunci>`\nContoh:\n• `!arsip modul 3`\n• `!arsip pak ilyas`\n• `!arsip TU`',
+          info.raw
+        );
+        return true;
+      }
+      if (!this.groupMemory) {
+        await this.replyWithTyping(info.remoteJid, 'Memori arsip grup belum aktif.', info.raw);
+        return true;
+      }
+      const hits = this.groupMemory.searchArchive(arg, { limit: 6 });
+      if (hits.length === 0) {
+        await this.replyWithTyping(
+          info.remoteJid,
+          `Tidak ditemukan obrolan yang cocok dengan *"${arg}"* di arsip grup.`,
+          info.raw
+        );
+        return true;
+      }
+      const lines = [`🗂️ *Arsip Obrolan Grup untuk "${arg}" (${hits.length} hasil):*`];
+      for (const h of hits) {
+        lines.push(`• [${h.date} ${h.time}] *${h.sender}*: ${h.text.replace(/\n+/g, ' / ').slice(0, 180)}`);
+      }
+      await this.replyWithTyping(info.remoteJid, lines.join('\n'), info.raw);
+      return true;
+    }
+
+    // !rangkum [N] -> minta AI merangkum N obrolan terakhir di chat ini
+    if (cmd === 'rangkum') {
+      const count = Math.min(25, Math.max(5, Number(arg) || 15));
+      const history = (this.chatHistory.get(info.remoteJid) || [])
+        .filter((h) => !startsWithAnyCommand(h.text, ['rangkum']))
+        .slice(-count);
+      if (history.length < 2) {
+        await this.replyWithTyping(
+          info.remoteJid,
+          'Belum cukup obrolan terbaru di chat ini untuk dirangkum.',
+          info.raw
+        );
+        return true;
+      }
+      const transcript = history
+        .map((h) => `${h.sender}: ${h.text}`)
+        .join('\n');
+      const aiRes = await this.geminiRouter.generate({
+        task: 'chat',
+        systemInstruction:
+          'Kamu asisten grup mahasiswa Informatika UMM. Rangkum percakapan berikut menjadi poin-poin singkat, jelas, dan santai untuk WhatsApp (maksimal 6 poin, sorot info tugas/kelas/jam/keputusan penting jika ada).',
+        prompt: `Rangkum ${history.length} pesan terakhir berikut:\n\n${transcript}`,
+        temperature: 0.3,
+        maxOutputTokens: 1024,
+      });
+      const { footerText, mentions } = this.buildReplyFooter(aiRes.modelId);
+      await this.replyWithTyping(
+        info.remoteJid,
+        `📝 *Rangkuman ${history.length} Chat Terakhir:*\n\n${aiRes.text}${footerText}`,
+        info.raw,
+        mentions
+      );
+      return true;
+    }
+
     // !model -> tampilkan status semua model fallback
-    if (low === '!model' || low === '!models') {
+    if (cmd === 'model' || cmd === 'models') {
       const statuses = this.geminiRouter.getStatusSummary();
       const lines = ['🧠 *Status Multi-Model AI Fallback:*'];
       for (const st of statuses) {
@@ -565,7 +883,7 @@ export class WaAgent {
     }
 
     // !bimbingan -> STRICT OWNER ONLY (DM 280 & Self-Chat 5559)!
-    if (low === '!bimbingan' || low.startsWith('!bimbingan ')) {
+    if (cmd === 'bimbingan') {
       if (!this.isOwnerScope(scope)) {
         await this.replyWithTyping(
           info.remoteJid,
@@ -588,6 +906,9 @@ export class WaAgent {
         `• Status: *${active.status}*`,
         `• Seksi target: ${active.targetSection || '-'}`,
         `• Anggota ditambahkan: ${(active.addedMembers || []).join(', ') || '-'}`,
+        (active.optOutMembers || []).length > 0
+          ? `• Opt-out / batal: ${active.optOutMembers.join(', ')}`
+          : null,
         `• Dibuka: ${formatWibDateTime(active.openedAt)}`,
         active.submittedAt ? `• Terkirim: ${formatWibDateTime(active.submittedAt)}` : null,
       ]
@@ -598,10 +919,13 @@ export class WaAgent {
     }
 
     // !watch-url -> OWNER ONLY
-    if (low.startsWith('!watch-url ')) {
+    if (cmd === 'watch-url') {
       if (!this.isOwnerScope(scope)) return false;
-      const url = text.slice('!watch-url '.length).trim();
-      const item = this.scheduleManager.addWatchUrl(url, detectScheduleType(url, 'UAS'));
+      if (!arg) {
+        await this.replyWithTyping(info.remoteJid, 'Format: `!watch-url <link PDF publik / Google Drive>`', info.raw);
+        return true;
+      }
+      const item = this.scheduleManager.addWatchUrl(arg, detectScheduleType(arg, 'UAS'));
       await this.replyWithTyping(
         info.remoteJid,
         `👁️ URL jadwal ditambahkan ke daftar pantauan (${item.type}):\n${item.url}\nSedang melakukan pengecekan awal...`,
@@ -612,9 +936,8 @@ export class WaAgent {
     }
 
     // !ingatkan <waktu> <pesan>
-    if (low.startsWith('!ingatkan ') || low.startsWith('!remind ')) {
-      const payload = text.replace(/^!(?:ingatkan|remind)\s+/i, '').trim();
-      const parsed = parseIndonesianReminder(payload);
+    if (cmd === 'ingatkan' || cmd === 'remind') {
+      const parsed = parseIndonesianReminder(arg);
       if (!parsed) {
         await this.replyWithTyping(
           info.remoteJid,
@@ -639,8 +962,8 @@ export class WaAgent {
     }
 
     // !reminder [hapus N]
-    if (low === '!reminder' || low === '!reminders' || low.startsWith('!reminder ')) {
-      const delMatch = text.match(/^!reminders?\s+(?:hapus|del|cancel)\s+(\S+)/i);
+    if (cmd === 'reminder' || cmd === 'reminders') {
+      const delMatch = arg.match(/^(?:hapus|del|cancel)\s+(\S+)/i);
       if (delMatch) {
         const removed = this.reminderStore.cancelReminderForTarget(info.remoteJid, delMatch[1]);
         await this.replyWithTyping(
@@ -671,12 +994,17 @@ export class WaAgent {
       return true;
     }
 
+    // Perintah !bot / !ai / !uas <pertanyaan> / !uts <pertanyaan> / !jadwal <pertanyaan> lanjut ke AI Agent
+    if (low && ['bot', 'ai', 'uas', 'uts', 'smt7', 'jadwal'].includes(cmd)) {
+      return false;
+    }
+
     return false;
   }
 
   async handleAiQuestion(info, scope, rawText) {
-    // Bersihkan prefix (!bot / !ai / !jadwal / !uas / !uts) & @mention nomor bot
-    let cleanQuery = rawText.replace(/^!(?:bot|ai|jadwal|uas|uts)\s+/i, '').trim();
+    // Bersihkan prefix (!bot / /bot / !ai / !jadwal / !uas / !uts) & @mention nomor bot
+    let cleanQuery = rawText.replace(/^[!/](?:bot|ai|jadwal|uas|uts|smt7)\s+/i, '').trim();
     cleanQuery = stripOwnMention(cleanQuery, Array.from(this.botPhones));
     if (!cleanQuery) {
       cleanQuery = 'Halo, ada yang bisa saya bantu?';
@@ -738,7 +1066,7 @@ export class WaAgent {
     }
 
     const systemInstruction = [
-      'Kamu adalah bot asisten AI WhatsApp di circle mahasiswa Semester 7 Prodi Informatika UMM (grup "infoo").',
+      'Kamu adalah *Bot Asisten Agus Siuuuu* 🐐⚽ — bot asisten AI WhatsApp buatan Agus (mahasiswa Semester 7 Prodi Informatika UMM) yang aktif di grup "infoo".',
       'Jawab dalam bahasa Indonesia santai, luwes, akrab, dan asik ala anak Informatika UMM Malang (boleh pakai sapaan santai seperti "rek", "ges", "bolo", "aman", "gas", "wkwk" secukupnya agar natural, tidak kaku/robotik, tapi tetap sopan, ringkas, dan jelas untuk format WhatsApp dengan *bold* seperlunya).',
       `Waktu saat ini: ${nowWibStr}.`,
       '',
@@ -747,6 +1075,7 @@ export class WaAgent {
       '- Jangan mengarang nama ruangan, jam, atau tanggal jika tidak ada di database atau arsip! Jika belum ada data jadwal resminya, katakan jujur apa adanya.',
       '- Ingat: mata kuliah Semester 7 ditandai warna KUNING di jadwal, tetapi kamu tetap wajib bisa menjawab MK semester mana pun (putih/biru/oranye/hijau/kuning) jika ada di database.',
       '- Jika ditanya soal hal yang pernah dibahas di grup infoo (jam buka TU, link spreadsheet grup matkul, InfoKHS, tugas/modul, ultah anggota, obrolan sebelumnya), manfaatkan blok PROFIL & ARSIP GRUP "infoo" di bawah.',
+      '- Jika user bertanya soal fitur bot atau cara pakai, sarankan untuk mengetik `!help` agar melihat seluruh daftar perintah lengkap (`!uas`, `!uts`, `!cari`, `!hari`, `!pdf`, `!arsip`, `!tu`, `!link`, `!ultah`, `!rangkum`, `!ingatkan`, `!reminder`, `!model`).',
       scope === 'public_group'
         ? '- PRIVASI KETAT: Kamu sedang berada di grup publik/teman. JANGAN PERNAH membahas atau menyebut info bimbingan pribadi Bu Nurhay.'
         : '- Kamu sedang berada di chat pribadi pemilik (Agus). Kamu boleh membantu soal jadwal UMM, info grup infoo, reminder pribadi, maupun status bimbingan TA.',
@@ -798,6 +1127,10 @@ export class WaAgent {
     });
 
     const { footerText, mentions } = this.buildReplyFooter(aiRes.modelId);
-    await this.replyWithTyping(info.remoteJid, `${aiRes.text}${footerText}`, info.raw, mentions);
+    const helpTip =
+      scope === 'public_group' && this.isMentioningBot(info) && this.config.assistant?.suggestHelpOnMention !== false
+        ? '\n\n_💡 Ketik `!help` untuk lihat semua fitur bot_'
+        : '';
+    await this.replyWithTyping(info.remoteJid, `${aiRes.text}${helpTip}${footerText}`, info.raw, mentions);
   }
 }

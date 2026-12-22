@@ -558,6 +558,161 @@ try {
     assert.ok(hitsLive.some((h) => h.sender === 'Boby'));
   });
 
+  // === 7. Menu !help / /help berkategori, saran !help saat @tag, & perintah cepat (!cari, !hari, !pdf, !tu, !link, !ultah, !arsip, !rangkum) ===
+  await runTest('9. WaAgent supports categorized !help / /help, @tag help suggestion, and rich commands', async () => {
+    const replies = [];
+    const sentDocs = [];
+    const gm = new GroupMemory({ baseDir: path.join(tmpRoot, 'gm-cmd-test') });
+    gm.saveProfile({
+      groupName: 'infoo',
+      campusFacts: [
+        'Portal Absen & InfoKHS: https://infokhs.umm.ac.id/',
+        'Jadwal UMM: https://informatika.umm.ac.id/jadwal-kuliah/',
+      ],
+      birthdays: [{ name: 'Akbar', date: '12 Desember' }],
+    });
+    gm.importFromMarkdown(
+      `## December 3, 2026\n[6:03 PM] **Novita:** jam 6.45 dibuka petugas, orang TU datang jam 7`,
+      { ownerDisplayName: 'Agus' }
+    );
+
+    const agent = new WaAgent({
+      config: {
+        assistant: {
+          enabled: true,
+          dryRun: false,
+          ownerDmJid: '6280000000001@s.whatsapp.net',
+          suggestHelpOnMention: true,
+          replyCooldownSeconds: 0,
+          showModelFooter: false,
+        },
+      },
+      geminiRouter: {
+        isConfigured: () => true,
+        getStatusSummary: () => [],
+        generate: async () => ({ text: 'Rangkuman singkat obrolan grup.', modelId: 'gemini-3.5-flash-lite', latencyMs: 50 }),
+      },
+      scheduleManager: scheduleMgr,
+      reminderStore: new ReminderStore({ filePath: path.join(tmpRoot, 'rem-cmd.json') }),
+      groupMemory: gm,
+      sendMessage: async (jid, text) => {
+        replies.push({ jid, text });
+        return { key: { id: `r-${replies.length}` } };
+      },
+      sendDocument: async (jid, doc) => {
+        sentDocs.push({ jid, doc });
+        return { key: { id: `d-${sentDocs.length}` } };
+      },
+      isSentByBot: () => false,
+    });
+
+    agent.configureIdentity({
+      botJids: ['6280000000002@s.whatsapp.net'],
+      ownerDmJid: '6280000000001@s.whatsapp.net',
+      ownerJids: ['6280000000001@s.whatsapp.net', '6280000000002@s.whatsapp.net'],
+      infoGroupJid: 'infoo@g.us',
+      allowedGroupJids: ['infoo@g.us'],
+      blockedGroupJids: [],
+    });
+
+    // (a) @tag kosong / sapaan -> langsung arahkan ke !help
+    await agent.handleMessage({
+      id: 'm1',
+      remoteJid: 'infoo@g.us',
+      fromMe: false,
+      participant: 'boby@s.whatsapp.net',
+      pushName: 'Boby',
+      text: '@6280000000002 halo',
+      mentionedJids: ['6280000000002@s.whatsapp.net'],
+    });
+    assert.match(replies.at(-1).text, /!help/);
+
+    // (b) /help di grup infoo -> tampilkan kategori lengkap TANPA blok Khusus Owner!
+    await agent.handleMessage({
+      id: 'm2',
+      remoteJid: 'infoo@g.us',
+      fromMe: false,
+      participant: 'boby@s.whatsapp.net',
+      pushName: 'Boby',
+      text: '/help',
+      mentionedJids: [],
+    });
+    assert.match(replies.at(-1).text, /\*Jadwal UTS & UAS UMM\*/);
+    assert.match(replies.at(-1).text, /\*Info Kuliah & Arsip Grup\*/);
+    assert.doesNotMatch(replies.at(-1).text, /Khusus Owner/);
+
+    // (c) !help di owner DM -> menampilkan blok Khusus Owner
+    await agent.handleMessage({
+      id: 'm3',
+      remoteJid: '6280000000001@s.whatsapp.net',
+      fromMe: false,
+      participant: '6280000000001@s.whatsapp.net',
+      pushName: 'Owner',
+      text: '!help',
+      mentionedJids: [],
+    });
+    assert.match(replies.at(-1).text, /Khusus Owner/);
+
+    // (d) !cari Pembelajaran Mesin A
+    await agent.handleMessage({
+      id: 'm4',
+      remoteJid: 'infoo@g.us',
+      fromMe: false,
+      participant: 'boby@s.whatsapp.net',
+      pushName: 'Boby',
+      text: '!cari Pembelajaran Mesin A',
+      mentionedJids: [],
+    });
+    assert.match(replies.at(-1).text, /Pembelajaran Mesin/);
+    assert.match(replies.at(-1).text, /601 GKB 4/);
+
+    // (e) !hari kamis
+    await agent.handleMessage({
+      id: 'm5',
+      remoteJid: 'infoo@g.us',
+      fromMe: false,
+      participant: 'boby@s.whatsapp.net',
+      pushName: 'Boby',
+      text: '!hari kamis',
+      mentionedJids: [],
+    });
+    assert.match(replies.at(-1).text, /Kamis/);
+    assert.match(replies.at(-1).text, /Pembelajaran Mesin/);
+
+    // (f) !pdf -> kirim ulang file PDF tersimpan
+    await agent.handleMessage({
+      id: 'm6',
+      remoteJid: 'infoo@g.us',
+      fromMe: false,
+      participant: 'boby@s.whatsapp.net',
+      pushName: 'Boby',
+      text: '!pdf',
+      mentionedJids: [],
+    });
+    assert.equal(sentDocs.length, 1);
+    assert.equal(sentDocs[0].doc.mimetype, 'application/pdf');
+
+    // (g) !tu, !link, !ultah, !arsip, !rangkum
+    for (const [idx, cmdText, expectedRe] of [
+      ['m7', '!tu', /06\.45 WIB/],
+      ['m8', '!link', /infokhs\.umm\.ac\.id/],
+      ['m9', '!ultah', /Akbar.*12 Desember/],
+      ['m10', '!arsip TU', /6\.45/],
+      ['m11', '!rangkum', /Rangkuman/],
+    ]) {
+      await agent.handleMessage({
+        id: idx,
+        remoteJid: 'infoo@g.us',
+        fromMe: false,
+        participant: 'boby@s.whatsapp.net',
+        pushName: 'Boby',
+        text: cmdText,
+        mentionedJids: [],
+      });
+      assert.match(replies.at(-1).text, expectedRe);
+    }
+  });
+
   console.log(`\nALL ${passed} AGENT & SCHEDULE TESTS PASSED!`);
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
