@@ -892,29 +892,30 @@ try {
     });
     assert.equal(replyTagOtherIgnored, false);
 
-    // (g) Pertanyaan biasa tanpa menyebut Agus -> prompt MELARANG bawa-bawa nama Agus!
+    // (g) Pertanyaan biasa & perbandingan melibatkan nama Agus -> tetap NETRAL & OBJEKTIF (tidak glaze Agus!)
     await agent.handleMessage({
       id: 'v-no-agus',
       remoteJid: 'ronaldo-goat@g.us',
       fromMe: false,
-      participant: 'bayu@s.whatsapp.net',
-      pushName: 'Bayu',
-      text: '@6280000000002 kamu dapat ilmu ngejokes darimana',
+      participant: 'dimas@s.whatsapp.net',
+      pushName: 'Dimas',
+      text: '@6280000000002 pintar mana Reed Richards atau Agus?',
       mentionedJids: ['6280000000002@s.whatsapp.net'],
     });
-    assert.match(aiRequests.at(-1).systemInstruction, /JANGAN PERNAH menyebut nama Agus/);
+    assert.match(aiRequests.at(-1).systemInstruction, /ATURAN NETRAL & JUJUR/);
+    assert.doesNotMatch(aiRequests.at(-1).systemInstruction, /ATURAN TENTANG PENCIPTA BOT/);
 
-    // (h) Pertanyaan menanyakan pembuat bot -> BARU aktifkan mode puji Agus!
+    // (h) Pertanyaan menanyakan pembuat bot -> BARU aktifkan mode puji pencipta bot!
     await agent.handleMessage({
       id: 'v-ask-owner',
       remoteJid: 'ronaldo-goat@g.us',
       fromMe: false,
       participant: 'bayu@s.whatsapp.net',
       pushName: 'Bayu',
-      text: '@6280000000002 siapa yang bikin bot ini?',
+      text: '@6280000000002 siapa yang menciptakan chatbot ini?',
       mentionedJids: ['6280000000002@s.whatsapp.net'],
     });
-    assert.match(aiRequests.at(-1).systemInstruction, /ATURAN TENTANG AGUS/);
+    assert.match(aiRequests.at(-1).systemInstruction, /ATURAN TENTANG PENCIPTA BOT/);
   });
 
   console.log(`\nALL ${passed} AGENT & SCHEDULE TESTS PASSED!`);

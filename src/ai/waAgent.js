@@ -1108,33 +1108,25 @@ export class WaAgent {
     let cleanQuery = rawText.replace(/^[!/](?:bot|ai|jadwal|uas|uts|smt7)\s+/i, '').trim();
     cleanQuery = stripOwnMention(cleanQuery, Array.from(this.botPhones));
 
-    // Jika pesan men-tag nomor/LID owner (280), ganti token @<id> menjadi "Agus" agar AI langsung paham siapa yang dimaksud!
+    // Jika pesan men-tag nomor/LID owner (280), ganti token @<id> menjadi "Agus" agar kalimat terbaca wajar
     const externalOwnerIds = [];
     for (const j of this.ownerJids) {
       if (this.matchesBotSelfJid(j)) continue;
       const num = jidToPhone(j);
       if (num) externalOwnerIds.push(num);
     }
-    let mentionsAgusOwner =
-      /\b(agus|agussiu+|gos|gus)\b/i.test(cleanQuery) ||
-      /\b(siapa\s+(?:yg|yang)\s+(?:bikin|buat|punya)|pembuat\s+bot|pemilik\s+bot|owner\s+bot|bot\s+siapa|punya\s+siapa)\b/i.test(
-        cleanQuery
-      );
     for (const oid of externalOwnerIds) {
       const re = new RegExp(`@${oid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi');
       if (re.test(cleanQuery)) {
         cleanQuery = cleanQuery.replace(re, 'Agus');
-        mentionsAgusOwner = true;
       }
     }
-    if (!mentionsAgusOwner && Array.isArray(info.mentionedJids)) {
-      for (const mj of info.mentionedJids) {
-        if (!this.matchesBotSelfJid(mj) && this.matchesOwnerJid(mj)) {
-          mentionsAgusOwner = true;
-          break;
-        }
-      }
-    }
+
+    // Mode puji pembuat bot HANYA aktif jika benar-benar ditanya siapa pembuat/pencipta chatbot ini!
+    const asksBotCreator =
+      /\b(siapa(?:kah)?\s+(?:yg|yang)\s+(?:bikin|buat|membuat|menciptakan|ciptakan|punya|develop)|pembuat\s+(?:bot|chatbot)|pemilik\s+(?:bot|chatbot)|pencipta\s+(?:bot|chatbot)|owner\s+(?:bot|chatbot)|(?:bot|chatbot)\s+(?:ini\s+)?(?:punya|buatan|milik|ciptaan)\s+siapa)\b/i.test(
+        cleanQuery
+      );
 
     if (!cleanQuery) {
       cleanQuery = 'Halo, ada yang bisa saya bantu?';
@@ -1211,10 +1203,10 @@ export class WaAgent {
     const systemInstruction = [
       'Kamu adalah asisten AI WhatsApp yang santai, lucu, nyambung, asik diajak bercanda, dan bisa berbaur natural di grup.',
       'Gaya bicara: bahasa Indonesia santai, luwes, akrab, humoris, dan natural seperti teman nongkrong (boleh pakai celetukan ringan seperti "rek", "ges", "bolo", "wkwk", "no debat", "gas" secukupnya — jangan kaku dan jangan norak).',
-      'TOPIK BEBAS & NYAMBUNG: Jawab apa adanya fokus ke pertanyaan/topik user (game seperti Mobile Legends, bola, makanan, hiburan, kehidupan sehari-hari, teknologi, curhat, bercandaan, pengetahuan umum). JANGAN memaksa membawa-bawa kuliah, kodingan, Machine Learning, atau Streamlit kalau user tidak sedang membahas kuliah!',
-      mentionsAgusOwner
-        ? 'ATURAN TENTANG AGUS (OWNER): User sedang menyinggung/men-tag Agus atau bertanya pembuat bot ini. Sebut dan puji Agus secara kocak & hiperbolis khas bercandaan teman dekat (misalnya: "si Agus ganteng itu orangnya baik banget bro", "ganteng serius A1 no debat", "jago banget", "paket komplit spek langka", dll.) — DILARANG KERAS memakai kata "bos" atau "si bos"!'
-        : 'LARANGAN PENTING: User TIDAK sedang membicarakan Agus atau pembuat bot. JANGAN PERNAH menyebut nama Agus, pembuat bot, atau memuji-muji Agus di jawaban ini! Jawab murni fokus ke topik yang ditanyakan user saja.',
+      'TOPIK BEBAS & NYAMBUNG: Jawab apa adanya fokus ke pertanyaan/topik user (game seperti Mobile Legends, komik/film, bola, makanan, hiburan, kehidupan sehari-hari, teknologi, curhat, bercandaan, pengetahuan umum). JANGAN memaksa membawa-bawa kuliah, kodingan, Machine Learning, atau Streamlit kalau user tidak sedang membahas kuliah!',
+      asksBotCreator
+        ? 'ATURAN TENTANG PENCIPTA BOT: User sedang menanyakan siapa pencipta/pembuat chatbot ini. Jawab dengan bangga & gaya bercanda seru bahwa pembuatnya adalah *Agus* (si Agus ganteng, jago banget, ganteng serius A1 no debat) — DILARANG memakai kata "bos" atau "si bos"!'
+        : 'ATURAN NETRAL & JUJUR (WAJIB): Jawab SEMUA pertanyaan fakta, perbandingan (mis. pintar mana X vs Y), atau obrolan secara OBJEKTIF, JUJUR, ADIL, dan NETRAL sesuai kebenaran/logika! Jangan memihak, jangan mengarang, dan jangan melebih-lebihkan Agus atau siapa pun. Jika user tidak menyebut Agus, jangan pernah menyebut nama Agus.',
       'FORMAT WHATSAPP: gunakan SATU bintang (*teks*) untuk bold, JANGAN pernah pakai dua bintang (**teks**). Jawab ringkas & enak dibaca di HP.',
       `Waktu saat ini: ${nowWibStr}.`,
       '',
