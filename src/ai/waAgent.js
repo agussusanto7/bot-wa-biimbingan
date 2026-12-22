@@ -292,7 +292,19 @@ export class WaAgent {
       action,
       modelId,
       latencyMs,
-      inputText: info.text || (info.hasDocument ? `[PDF] ${info.documentFileName}` : ''),
+      inputText:
+        info.text ||
+        (info.hasDocument
+          ? `[PDF] ${info.documentFileName}`
+          : info.hasVideo
+            ? '[VIDEO]'
+            : info.hasAudio
+              ? '[AUDIO/VN]'
+              : info.hasSticker
+                ? '[STIKER]'
+                : info.hasImage
+                  ? '[GAMBAR]'
+                  : ''),
       replyText,
     });
   }
@@ -420,22 +432,26 @@ export class WaAgent {
       }
 
       // Pesan masuk dari nomor utama Anda (280) ke bot (5559):
-      // Boleh perintah '!'/'/', PDF jadwal, gambar, reply, ATAU chat bebas natural langsung!
+      // Boleh perintah '!'/'/', PDF jadwal, gambar, stiker, video, audio/VN, reply, ATAU chat bebas natural langsung!
+      const hasOwnerMediaOrText =
+        text.length > 0 || info.hasImage || info.hasSticker || info.hasVideo || info.hasAudio;
       if (startsWithAnyCommand(text, OWNER_COMMANDS)) return true;
       if (isPdfDoc && this.looksLikeScheduleUpload(info)) return true;
-      if (this.config.assistant?.allowNaturalChatInOwnerDm !== false && (text.length > 0 || info.hasImage)) {
+      if (this.config.assistant?.allowNaturalChatInOwnerDm !== false && hasOwnerMediaOrText) {
         return true;
       }
-      if (this.isReplyingToBot(info) && (text.length > 0 || info.hasImage)) return true;
+      if (this.isReplyingToBot(info) && hasOwnerMediaOrText) return true;
       return false;
     }
 
     if (scope === 'owner_self_dm') {
       // Di chat "Pesan ke diri sendiri" milik nomor bot (5559) yang sering dipakai catatan pribadi,
       // bot HANYA merespons jika pakai prefix '!'/'/', PDF jadwal, atau reply pesan bot.
+      const hasSelfReplyContent =
+        text.length > 0 || info.hasImage || info.hasSticker || info.hasVideo || info.hasAudio;
       if (startsWithAnyCommand(text, OWNER_COMMANDS)) return true;
       if (isPdfDoc && this.looksLikeScheduleUpload(info)) return true;
-      if (this.isReplyingToBot(info) && text.length > 0) return true;
+      if (this.isReplyingToBot(info) && hasSelfReplyContent) return true;
       return false;
     }
 
@@ -477,10 +493,11 @@ export class WaAgent {
 
       // Teman lain (atau nomor utama 280) di grup whitelist:
       // 1) @tag bot -> jawab
-      // 2) Reply pesan bot (teks, gambar, MAUPUN stiker polos!) -> jawab HANYA jika TIDAK sedang men-@tag orang lain!
+      // 2) Reply pesan bot (teks, gambar, stiker, video/GIF, maupun audio/VN!) -> jawab HANYA jika TIDAK sedang men-@tag orang lain!
       // 3) Perintah eksplisit (!help, /help, !cari, dll.) -> jawab
       // Chat biasa lainnya -> DIAM!
-      const hasContent = text.length > 0 || info.hasImage || info.hasSticker;
+      const hasContent =
+        text.length > 0 || info.hasImage || info.hasSticker || info.hasVideo || info.hasAudio;
       if (this.isMentioningBot(info)) return true;
       if (this.isReplyingToBot(info) && !this.isMentioningSomeoneElseOnly(info) && hasContent) {
         return true;
@@ -692,9 +709,17 @@ export class WaAgent {
     const parsedCmd = extractCommand(text, OWNER_COMMANDS);
     const low = text.toLowerCase().trim();
 
-    // Jika orang nge-@tag bot kosong atau sekadar nyapa/tanya fitur di grup (TANPA gambar/stiker & TANPA me-reply pesan lain) -> langsung arahkan ke !help!
+    // Jika orang nge-@tag bot kosong atau sekadar nyapa/tanya fitur di grup (TANPA media & TANPA me-reply pesan lain) -> langsung arahkan ke !help!
     const hasMediaOrQuotedContext = Boolean(
-      info.hasImage || info.hasQuotedImage || info.hasSticker || info.hasQuotedSticker || info.quotedText
+      info.hasImage ||
+        info.hasQuotedImage ||
+        info.hasSticker ||
+        info.hasQuotedSticker ||
+        info.hasVideo ||
+        info.hasQuotedVideo ||
+        info.hasAudio ||
+        info.hasQuotedAudio ||
+        info.quotedText
     );
     if (
       !parsedCmd &&
@@ -1133,6 +1158,12 @@ export class WaAgent {
       if (info.hasSticker) {
         cleanQuery =
           'User membalas pesanmu hanya dengan stiker ini (tanpa teks). Baca teks/ekspresi di dalam gambar stiker lalu balas balik dengan lucu, santai, dan nyambung dengan pesan yang sedang di-reply!';
+      } else if (info.hasVideo) {
+        cleanQuery =
+          'User mengirim/membalas dengan VIDEO pendek/stiker video ini (tanpa teks). Perhatikan visual, baca teks yang muncul di layar video, DAN dengarkan suara/audio di dalamnya lalu balas dengan lucu, santai, dan nyambung!';
+      } else if (info.hasAudio) {
+        cleanQuery =
+          'User mengirim/membalas dengan VOICE NOTE / AUDIO ini (tanpa teks). Dengarkan isi omongan atau suara di dalam audio tersebut lalu balas dengan santai, lucu, dan nyambung!';
       } else if (info.hasImage) {
         cleanQuery =
           'User mengirim/membalas dengan gambar ini (tanpa teks). Lihat isi gambar dan tanggapi dengan santai, seru, dan nyambung!';
@@ -1249,50 +1280,87 @@ export class WaAgent {
       info.quotedText ? `[Pesan yang di-reply]\n${info.quotedText}\n` : '',
       info.hasQuotedImage ? '[User sedang me-reply sebuah GAMBAR — perhatikan gambar terlampir!]\n' : '',
       info.hasQuotedSticker ? '[User sedang me-reply sebuah STIKER WA — perhatikan gambar stiker terlampir dan tanggapi dengan seru/nyambung!]\n' : '',
+      info.hasQuotedVideo ? '[User sedang me-reply sebuah VIDEO — perhatikan visual, teks di layar, dan suara/audio pada video terlampir!]\n' : '',
+      info.hasQuotedAudio ? '[User sedang me-reply sebuah VOICE NOTE / AUDIO — dengarkan isi suara/audio terlampir!]\n' : '',
       info.hasImage ? '[User melampirkan GAMBAR langsung bersama pesannya — perhatikan gambar terlampir!]\n' : '',
       info.hasSticker ? '[User mengirim STIKER WA — perhatikan gambar stiker terlampir!]\n' : '',
+      info.hasVideo ? '[User mengirim VIDEO/GIF langsung — perhatikan visual, baca teks di layar, dan dengarkan audio di video terlampir!]\n' : '',
+      info.hasAudio ? '[User mengirim VOICE NOTE / AUDIO langsung — dengarkan isi suara/audio terlampir!]\n' : '',
       `[Pesan dari ${senderLabel}]\n${cleanQuery}`,
     ]
       .filter(Boolean)
       .join('\n');
 
-    // Unduh gambar atau stiker jika pesan mengandung media langsung ATAU me-reply gambar/stiker (Vision Multimodal!)
+    // Unduh media (gambar, stiker, video, atau audio/VN) baik langsung maupun yang di-reply (Gemini Multimodal!)
     const parts = [{ text: userPrompt }];
     let attachedMediaKind = null;
-    const hasVisualMedia = Boolean(
-      info.hasImage || info.hasQuotedImage || info.hasSticker || info.hasQuotedSticker
-    );
-    if (this.downloadMedia && hasVisualMedia) {
-      try {
-        const isDirect = Boolean(info.hasImage || info.hasSticker);
-        const mediaTarget = isDirect ? info.raw : info.quotedRawMsg;
-        const isSticker = Boolean(info.hasSticker || (!info.hasImage && info.hasQuotedSticker));
-        const mime = info.hasImage
-          ? info.imageMimeType || 'image/jpeg'
-          : info.hasSticker
-            ? info.stickerMimeType || 'image/webp'
-            : info.hasQuotedImage
-              ? info.quotedImageMimeType || 'image/jpeg'
-              : info.quotedStickerMimeType || 'image/webp';
+    const mediaSpec = (() => {
+      if (info.hasImage) {
+        return { kind: 'image', target: info.raw, mime: info.imageMimeType || 'image/jpeg', maxBytes: 8 * 1024 * 1024, declaredBytes: 0 };
+      }
+      if (info.hasSticker) {
+        return { kind: 'sticker', target: info.raw, mime: info.stickerMimeType || 'image/webp', maxBytes: 8 * 1024 * 1024, declaredBytes: 0 };
+      }
+      if (info.hasVideo) {
+        return { kind: 'video', target: info.raw, mime: info.videoMimeType || 'video/mp4', maxBytes: 12 * 1024 * 1024, declaredBytes: info.videoFileLength || 0 };
+      }
+      if (info.hasAudio) {
+        return { kind: 'audio', target: info.raw, mime: info.audioMimeType || 'audio/ogg', maxBytes: 12 * 1024 * 1024, declaredBytes: info.audioFileLength || 0 };
+      }
+      if (info.hasQuotedImage) {
+        return { kind: 'image', target: info.quotedRawMsg, mime: info.quotedImageMimeType || 'image/jpeg', maxBytes: 8 * 1024 * 1024, declaredBytes: 0 };
+      }
+      if (info.hasQuotedSticker) {
+        return { kind: 'sticker', target: info.quotedRawMsg, mime: info.quotedStickerMimeType || 'image/webp', maxBytes: 8 * 1024 * 1024, declaredBytes: 0 };
+      }
+      if (info.hasQuotedVideo) {
+        return { kind: 'video', target: info.quotedRawMsg, mime: info.quotedVideoMimeType || 'video/mp4', maxBytes: 12 * 1024 * 1024, declaredBytes: info.quotedVideoFileLength || 0 };
+      }
+      if (info.hasQuotedAudio) {
+        return { kind: 'audio', target: info.quotedRawMsg, mime: info.quotedAudioMimeType || 'audio/ogg', maxBytes: 12 * 1024 * 1024, declaredBytes: info.quotedAudioFileLength || 0 };
+      }
+      return null;
+    })();
 
-        if (mediaTarget) {
-          const mediaBuf = await this.downloadMedia(mediaTarget);
-          if (Buffer.isBuffer(mediaBuf) && mediaBuf.length > 0 && mediaBuf.length <= 8 * 1024 * 1024) {
+    if (this.downloadMedia && mediaSpec?.target) {
+      if (mediaSpec.declaredBytes > mediaSpec.maxBytes) {
+        parts[0].text += `\n(Catatan: ukuran file ${mediaSpec.kind} melebihi batas ${(mediaSpec.maxBytes / (1024 * 1024)).toFixed(0)} MB sehingga tidak bisa diunduh — beri tahu user dengan santai agar kirim yang lebih pendek/kecil.)`;
+      } else {
+        try {
+          const mediaBuf = await this.downloadMedia(mediaSpec.target);
+          if (Buffer.isBuffer(mediaBuf) && mediaBuf.length > 0 && mediaBuf.length <= mediaSpec.maxBytes) {
+            const cleanMime =
+              String(mediaSpec.mime || '')
+                .split(';')[0]
+                .trim()
+                .toLowerCase() ||
+              (mediaSpec.kind === 'video'
+                ? 'video/mp4'
+                : mediaSpec.kind === 'audio'
+                  ? 'audio/ogg'
+                  : mediaSpec.kind === 'sticker'
+                    ? 'image/webp'
+                    : 'image/jpeg');
             parts.push({
               inlineData: {
-                mimeType: mime.split(';')[0].trim() || (isSticker ? 'image/webp' : 'image/jpeg'),
+                mimeType: cleanMime,
                 data: mediaBuf.toString('base64'),
               },
             });
-            attachedMediaKind = isSticker ? 'sticker' : 'image';
+            attachedMediaKind = mediaSpec.kind;
+          } else if (Buffer.isBuffer(mediaBuf) && mediaBuf.length > mediaSpec.maxBytes) {
+            parts[0].text += `\n(Catatan: ukuran file ${mediaSpec.kind} melebihi batas ${(mediaSpec.maxBytes / (1024 * 1024)).toFixed(0)} MB — beri tahu user dengan santai.)`;
           }
+        } catch (err) {
+          logger.warn(`Gagal mengunduh ${mediaSpec.kind} untuk Multimodal AI (lanjut teks saja)`, {
+            err: err.message,
+          });
         }
-      } catch (err) {
-        logger.warn('Gagal mengunduh gambar/stiker untuk Vision AI (lanjut teks saja)', {
-          err: err.message,
-        });
       }
     }
+
+    const aiTimeoutMs =
+      attachedMediaKind === 'video' || attachedMediaKind === 'audio' ? 35_000 : null;
 
     let aiRes;
     try {
@@ -1302,18 +1370,26 @@ export class WaAgent {
         contents: [{ role: 'user', parts }],
         temperature: 0.35,
         maxOutputTokens: 1536,
+        ...(aiTimeoutMs ? { timeoutMs: aiTimeoutMs } : {}),
       });
     } catch (err) {
-      // Fallback aman bila stiker animasi WebP ditolak decoder Vision -> ulangi tanpa lampiran biner
-      if (attachedMediaKind === 'sticker') {
-        logger.warn('Stiker (kemungkinan animasi) gagal dibaca Vision, fallback ke teks saja', {
+      // Fallback aman bila stiker animasi WebP atau codec video/audio ditolak decoder Vision -> ulangi tanpa lampiran biner
+      if (attachedMediaKind === 'sticker' || attachedMediaKind === 'video' || attachedMediaKind === 'audio') {
+        const failedKind = attachedMediaKind;
+        logger.warn(`Media (${failedKind}) gagal dibaca Multimodal AI, fallback ke teks saja`, {
           err: err.message,
         });
         attachedMediaKind = null;
+        const kindNote =
+          failedKind === 'sticker'
+            ? 'stiker ini berformat animasi gerak sehingga gambarnya tidak bisa dibaca penuh oleh server AI'
+            : failedKind === 'video'
+              ? 'format/codec video ini sementara tidak bisa didekode server AI'
+              : 'format audio/voice note ini sementara tidak bisa didekode server AI';
         aiRes = await this.geminiRouter.generate({
           task: 'chat',
           systemInstruction,
-          prompt: `${userPrompt}\n(Catatan: stiker ini berformat animasi gerak sehingga gambarnya tidak bisa dibaca penuh oleh server AI — beri tahu user dengan santai.)`,
+          prompt: `${userPrompt}\n(Catatan: ${kindNote} — beri tahu user dengan santai.)`,
           temperature: 0.35,
           maxOutputTokens: 1536,
         });

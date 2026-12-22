@@ -980,6 +980,163 @@ try {
     assert.ok(rawImgQuote.message.imageMessage.contextInfo);
   });
 
+  // === 11. Multimodal Video (visual + teks + audio) & Voice Note / Audio WA ===
+  await runTest('11. WaAgent handles direct/quoted video (GIF/PTV) & audio/VN, respects size limit & ignores casual chat', async () => {
+    const aiRequests = [];
+    let downloadCalls = 0;
+
+    const mockRouter = {
+      isConfigured: () => true,
+      getStatusSummary: () => [],
+      generate: async (req) => {
+        aiRequests.push(req);
+        return { text: 'Mantap videonya/VN-nya!', modelId: 'gemini-3.5-flash-lite', latencyMs: 75, attemptedCount: 1 };
+      },
+    };
+
+    const agent = new WaAgent({
+      config: {
+        assistant: { enabled: true, dryRun: false, replyCooldownSeconds: 0, showModelFooter: false },
+      },
+      geminiRouter: mockRouter,
+      scheduleManager: scheduleMgr,
+      reminderStore: new ReminderStore({ filePath: path.join(tmpRoot, 'media-rem.json') }),
+      sendMessage: async () => ({ key: { id: 'm-bot-1' } }),
+      sendPresence: async () => {},
+      downloadMedia: async () => {
+        downloadCalls++;
+        return Buffer.from('FAKE_MEDIA_BYTES');
+      },
+      isSentByBot: (id) => id === 'm-bot-1',
+    });
+
+    agent.configureIdentity({
+      botJids: ['6280000000002@s.whatsapp.net'],
+      ownerDmJid: '6280000000001@s.whatsapp.net',
+      ownerJids: ['6280000000001@s.whatsapp.net', '6280000000002@s.whatsapp.net'],
+      allowedGroupJids: ['test-media@g.us'],
+      blockedGroupJids: [],
+    });
+
+    // (a) User reply bot dengan video/stiker video (tanpa caption, seperti video bersuara bertuliskan "BILANG")
+    const rawVideoReply = {
+      key: { id: 'm-vid-1', remoteJid: 'test-media@g.us', fromMe: false, participant: '6280000000001@s.whatsapp.net' },
+      pushName: 'Owner',
+      messageTimestamp: Math.floor(Date.now() / 1000),
+      message: {
+        videoMessage: {
+          mimetype: 'video/mp4',
+          seconds: 4,
+          fileLength: 450_000,
+          contextInfo: {
+            stanzaId: 'm-bot-1',
+            participant: '6280000000002@s.whatsapp.net',
+            quotedMessage: { conversation: 'Gas lunasin dulu lah' },
+          },
+        },
+      },
+    };
+    const infoVid = extractMessageInfo(rawVideoReply);
+    assert.equal(infoVid.hasVideo, true);
+    assert.equal(infoVid.videoFileLength, 450_000);
+    assert.equal(infoVid.quotedId, 'm-bot-1');
+
+    const okVid = await agent.handleMessage(infoVid);
+    assert.equal(okVid, true);
+    assert.equal(aiRequests.length, 1);
+    assert.equal(aiRequests[0].timeoutMs, 35_000);
+    assert.equal(aiRequests[0].contents[0].parts[1].inlineData.mimeType, 'video/mp4');
+    assert.match(aiRequests[0].contents[0].parts[0].text, /VIDEO/i);
+
+    // (b) User reply bot dengan Voice Note (audio/ogg; codecs=opus -> normalisasi ke audio/ogg)
+    const rawAudioReply = {
+      key: { id: 'm-aud-1', remoteJid: 'test-media@g.us', fromMe: false, participant: '6280000000001@s.whatsapp.net' },
+      pushName: 'Owner',
+      messageTimestamp: Math.floor(Date.now() / 1000),
+      message: {
+        audioMessage: {
+          mimetype: 'audio/ogg; codecs=opus',
+          ptt: true,
+          seconds: 6,
+          fileLength: 32_000,
+          contextInfo: {
+            stanzaId: 'm-bot-1',
+            participant: '6280000000002@s.whatsapp.net',
+          },
+        },
+      },
+    };
+    const infoAud = extractMessageInfo(rawAudioReply);
+    assert.equal(infoAud.hasAudio, true);
+    assert.equal(infoAud.audioIsPtt, true);
+    const okAud = await agent.handleMessage(infoAud);
+    assert.equal(okAud, true);
+    assert.equal(aiRequests.length, 2);
+    assert.equal(aiRequests[1].timeoutMs, 35_000);
+    assert.equal(aiRequests[1].contents[0].parts[1].inlineData.mimeType, 'audio/ogg');
+
+    // (c) User @tag bot sambil me-reply video/VN orang lain -> quotedRawMsg diunduh & dikirim ke Gemini
+    const rawTagQuotedPtv = {
+      key: { id: 'm-qptv-1', remoteJid: 'test-media@g.us', fromMe: false, participant: 'budi@s.whatsapp.net' },
+      pushName: 'Budi',
+      messageTimestamp: Math.floor(Date.now() / 1000),
+      message: {
+        extendedTextMessage: {
+          text: '@6280000000002 dia ngomong apa di video ini?',
+          contextInfo: {
+            stanzaId: 'other-ptv-1',
+            participant: 'andi@s.whatsapp.net',
+            mentionedJid: ['6280000000002@s.whatsapp.net'],
+            quotedMessage: {
+              ptvMessage: { mimetype: 'video/mp4', seconds: 5, fileLength: 300_000 },
+            },
+          },
+        },
+      },
+    };
+    const infoQPtv = extractMessageInfo(rawTagQuotedPtv);
+    assert.equal(infoQPtv.hasQuotedVideo, true);
+    const okQPtv = await agent.handleMessage(infoQPtv);
+    assert.equal(okQPtv, true);
+    assert.equal(aiRequests.length, 3);
+    assert.equal(aiRequests[2].contents[0].parts[1].inlineData.mimeType, 'video/mp4');
+
+    // (d) Video kegedean (>12 MB) -> TIDAK diunduh, beri catatan batas ukuran
+    const dlBefore = downloadCalls;
+    const rawHugeVid = {
+      key: { id: 'm-huge-1', remoteJid: 'test-media@g.us', fromMe: false, participant: '6280000000001@s.whatsapp.net' },
+      pushName: 'Owner',
+      messageTimestamp: Math.floor(Date.now() / 1000),
+      message: {
+        videoMessage: {
+          mimetype: 'video/mp4',
+          fileLength: 25 * 1024 * 1024,
+          contextInfo: { stanzaId: 'm-bot-1', participant: '6280000000002@s.whatsapp.net' },
+        },
+      },
+    };
+    const okHuge = await agent.handleMessage(extractMessageInfo(rawHugeVid));
+    assert.equal(okHuge, true);
+    assert.equal(downloadCalls, dlBefore);
+    assert.equal(aiRequests[3].contents[0].parts.length, 1);
+    assert.match(aiRequests[3].contents[0].parts[0].text, /melebihi batas 12 MB/);
+
+    // (e) Video/VN biasa di grup (tanpa @tag & tanpa reply bot) -> WAJIB DIAM!
+    const rawCasualVid = {
+      key: { id: 'm-cas-1', remoteJid: 'test-media@g.us', fromMe: false, participant: 'budi@s.whatsapp.net' },
+      pushName: 'Budi',
+      messageTimestamp: Math.floor(Date.now() / 1000),
+      message: { videoMessage: { mimetype: 'video/mp4', seconds: 3 } },
+    };
+    assert.equal(await agent.handleMessage(extractMessageInfo(rawCasualVid)), false);
+
+    // (f) sanitizeQuotedForSend membersihkan ptvMessage & audioMessage tanpa mutasi objek asli
+    const cleanedAud = sanitizeQuotedForSend(rawAudioReply);
+    assert.equal(cleanedAud.message.audioMessage.ptt, true);
+    assert.equal(cleanedAud.message.audioMessage.contextInfo, undefined);
+    assert.ok(rawAudioReply.message.audioMessage.contextInfo);
+  });
+
   console.log(`\nALL ${passed} AGENT & SCHEDULE TESTS PASSED!`);
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
