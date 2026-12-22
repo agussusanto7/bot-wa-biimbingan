@@ -17,7 +17,7 @@ import { WaAgent } from '../src/ai/waAgent.js';
 import { GroupMemory } from '../src/services/groupMemory.js';
 import { UsageLogger } from '../src/utils/usageLogger.js';
 import { SessionStore } from '../src/engine/sessionStore.js';
-import { extractMessageInfo } from '../src/wa/messageUtils.js';
+import { extractMessageInfo, sanitizeQuotedForSend } from '../src/wa/messageUtils.js';
 import { parseListMessage } from '../src/engine/listParser.js';
 
 let passed = 0;
@@ -951,6 +951,33 @@ try {
     assert.equal(aiRequests.length, countBefore + 1);
     assert.equal(aiRequests.at(-1).contents[0].parts[1].inlineData.mimeType, 'image/webp');
     assert.match(aiRequests.at(-1).contents[0].parts[0].text, /stiker ini \(tanpa teks\)/i);
+
+    // (j) sanitizeQuotedForSend membersihkan field berat imageMessage (scansSidecar/annotations/contextInfo)
+    const rawImgQuote = {
+      key: { remoteJid: 'ronaldo-goat@g.us', id: 'IMG-1', participant: 'dimas@lid', fromMe: false },
+      message: {
+        imageMessage: {
+          caption: 'Jangan macam-macam',
+          mimetype: 'image/jpeg',
+          jpegThumbnail: Buffer.from([1, 2, 3]),
+          scansSidecar: Buffer.from([9, 9]),
+          midQualityFileSha256: Buffer.from([8, 8]),
+          interactiveAnnotations: [{ x: 1 }],
+          contextInfo: { stanzaId: 'OLD-1' },
+        },
+      },
+    };
+    const cleaned = sanitizeQuotedForSend(rawImgQuote);
+    assert.equal(cleaned.key.id, 'IMG-1');
+    assert.equal(cleaned.message.imageMessage.caption, 'Jangan macam-macam');
+    assert.equal(cleaned.message.imageMessage.mimetype, 'image/jpeg');
+    assert.ok(Buffer.isBuffer(cleaned.message.imageMessage.jpegThumbnail));
+    assert.equal(cleaned.message.imageMessage.scansSidecar, undefined);
+    assert.equal(cleaned.message.imageMessage.midQualityFileSha256, undefined);
+    assert.equal(cleaned.message.imageMessage.interactiveAnnotations, undefined);
+    assert.equal(cleaned.message.imageMessage.contextInfo, undefined);
+    // Pastikan objek asli tidak ikut termutasi
+    assert.ok(rawImgQuote.message.imageMessage.contextInfo);
   });
 
   console.log(`\nALL ${passed} AGENT & SCHEDULE TESTS PASSED!`);

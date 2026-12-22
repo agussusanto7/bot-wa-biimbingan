@@ -21,7 +21,8 @@
     },
     "PROD": {
       "jids": [],
-      "nameIncludes": ["Nurhay", "ibu Nurhay"],
+      "nameIncludes": ["Nurhay", "ibu Nurhay", "Nur Hayatin", "Hayatin", "Bu Nur"],
+      "allowGroupAdmin": true,
       "allowAnySenderInTest": false
     }
   },

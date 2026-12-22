@@ -210,3 +210,71 @@ export function extractMessageInfo(msg) {
     raw: msg,
   };
 }
+
+/**
+ * Bersihkan payload quoted untuk media (imageMessage / videoMessage) sebelum dikirim via Baileys.
+ * WhatsApp Desktop/Web kadang gagal merender balasan yang meng-quote imageMessage mentah berisi
+ * scansSidecar, midQualityFileSha256, interactiveAnnotations, atau nested contextInfo.
+ */
+export function sanitizeQuotedForSend(quotedRaw) {
+  if (!quotedRaw || !quotedRaw.key || !quotedRaw.message) return quotedRaw;
+  const { content } = unwrapMessage(quotedRaw.message);
+  if (!content) return quotedRaw;
+
+  const img = content.imageMessage;
+  if (img) {
+    const cleanImg = {};
+    for (const field of [
+      'url',
+      'mimetype',
+      'caption',
+      'fileSha256',
+      'fileLength',
+      'height',
+      'width',
+      'mediaKey',
+      'fileEncSha256',
+      'directPath',
+      'jpegThumbnail',
+    ]) {
+      if (img[field] !== undefined && img[field] !== null) {
+        cleanImg[field] = img[field];
+      }
+    }
+    return {
+      key: { ...quotedRaw.key },
+      ...(quotedRaw.participant ? { participant: quotedRaw.participant } : {}),
+      message: { imageMessage: cleanImg },
+    };
+  }
+
+  const vid = content.videoMessage;
+  if (vid) {
+    const cleanVid = {};
+    for (const field of [
+      'url',
+      'mimetype',
+      'caption',
+      'fileSha256',
+      'fileLength',
+      'seconds',
+      'height',
+      'width',
+      'mediaKey',
+      'fileEncSha256',
+      'directPath',
+      'jpegThumbnail',
+    ]) {
+      if (vid[field] !== undefined && vid[field] !== null) {
+        cleanVid[field] = vid[field];
+      }
+    }
+    return {
+      key: { ...quotedRaw.key },
+      ...(quotedRaw.participant ? { participant: quotedRaw.participant } : {}),
+      message: { videoMessage: cleanVid },
+    };
+  }
+
+  return quotedRaw;
+}

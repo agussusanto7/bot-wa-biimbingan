@@ -88,7 +88,7 @@ export async function createWhatsAppClient({ config, onReady, onMessages, onMess
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
       msgRetryCounterCache,
-      maxMsgRetryCount: 2,
+      maxMsgRetryCount: 5,
       retryRequestDelayMs: 500,
       shouldIgnoreJid: (jid) => jid === 'status@broadcast' || jid?.endsWith('@newsletter'),
       cachedGroupMetadata: async (jid) => groupMetadataCache.get(normalizeJid(jid)),

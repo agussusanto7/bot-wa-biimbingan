@@ -10,7 +10,7 @@ import {
   rememberMessage,
   downloadMediaBuffer,
 } from './wa/client.js';
-import { extractMessageInfo, normalizeJid } from './wa/messageUtils.js';
+import { extractMessageInfo, normalizeJid, sanitizeQuotedForSend } from './wa/messageUtils.js';
 import { classifyMessage } from './engine/classifier.js';
 import { parseListMessage, memberMatchesText } from './engine/listParser.js';
 import { SessionStore } from './engine/sessionStore.js';
@@ -33,7 +33,27 @@ function isTriggerSender(info, senderConfig, participantMeta = null) {
   }
 
   const allowedJids = (senderConfig.jids || []).map(normalizeJid).filter(Boolean);
-  if (allowedJids.length > 0 && allowedJids.includes(info.participant)) {
+  const allowedPhones = new Set(
+    allowedJids
+      .filter((j) => j.endsWith('@s.whatsapp.net'))
+      .map((j) => j.split('@')[0])
+  );
+  if (allowedJids.length > 0) {
+    const senderCandidates = [
+      info.participant,
+      info.participantAlt,
+      info.senderPn,
+      info.senderLid,
+    ]
+      .map(normalizeJid)
+      .filter(Boolean);
+    for (const c of senderCandidates) {
+      if (allowedJids.includes(c)) return true;
+      if (c.endsWith('@s.whatsapp.net') && allowedPhones.has(c.split('@')[0])) return true;
+    }
+  }
+
+  if (senderConfig.allowGroupAdmin && participantMeta?.admin) {
     return true;
   }
 
@@ -164,16 +184,41 @@ async function main() {
     }
   }
 
+  async function sendWithTimeout(jid, payload, opts, timeoutMs = 20000) {
+    let timer;
+    try {
+      return await Promise.race([
+        activeSock.sendMessage(jid, payload, opts),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('sendMessage timeout (socket kemungkinan macet)')), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async function sendTrackedText(jid, text, quotedRaw = null, mentions = []) {
     if (!activeSock || !jid) {
       throw new Error('Socket WA atau JID tujuan belum siap.');
     }
-    const opts = quotedRaw ? { quoted: quotedRaw } : undefined;
+    const cleanQuoted = quotedRaw ? sanitizeQuotedForSend(quotedRaw) : null;
+    const opts = cleanQuoted ? { quoted: cleanQuoted } : undefined;
     const payload = {
       text,
       ...(Array.isArray(mentions) && mentions.length > 0 ? { mentions } : {}),
     };
-    const sent = await activeSock.sendMessage(jid, payload, opts);
+    let sent;
+    try {
+      sent = await sendWithTimeout(jid, payload, opts);
+    } catch (err) {
+      if (!opts) throw err;
+      logger.warn('Kirim balasan dengan quote gagal, mencoba ulang tanpa quote...', {
+        jid,
+        err: err.message,
+      });
+      sent = await sendWithTimeout(jid, payload, undefined);
+    }
     rememberMessage(sent);
     markSentByBot(sent);
     return sent;
@@ -745,8 +790,14 @@ async function main() {
     },
 
     onMessagesUpdate: async (sock, updates) => {
-      if (!targetGroupJid) return;
       for (const upd of updates || []) {
+        if (upd?.update?.status === 0 && upd?.key?.id && sentByBotIds.has(upd.key.id)) {
+          logger.warn('Status pengiriman pesan bot gagal/ERROR dari server WA', {
+            remoteJid: upd.key.remoteJid,
+            id: upd.key.id,
+          });
+        }
+        if (!targetGroupJid) continue;
         if (normalizeJid(upd?.key?.remoteJid || '') !== targetGroupJid) continue;
         if (upd?.update?.message) {
           const fakeMsg = {
