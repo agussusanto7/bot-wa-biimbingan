@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadEnv } from './utils/env.js';
-import { loadConfig, getActiveGroupConfig, getActiveSenderConfig } from './config.js';
+import { loadConfig } from './config.js';
 import {
   createWhatsAppClient,
   listAllGroups,
@@ -19,6 +19,7 @@ import { GeminiRouter } from './ai/geminiRouter.js';
 import { ScheduleManager } from './services/scheduleManager.js';
 import { ReminderStore } from './services/reminderStore.js';
 import { GroupMemory } from './services/groupMemory.js';
+import { TitipStore } from './services/titipStore.js';
 import { WaAgent } from './ai/waAgent.js';
 import { UsageLogger } from './utils/usageLogger.js';
 import { logger, beep } from './utils/logger.js';
@@ -87,26 +88,24 @@ function buildParticipantMap(groupMeta) {
 
 async function main() {
   const config = loadConfig();
-  const groupConfig = getActiveGroupConfig(config);
-  const senderConfig = getActiveSenderConfig(config);
   const assistantCfg = config.assistant || { enabled: false };
   const ummCfg = config.ummSchedule || { enabled: false };
-  const isTestMode = config.mode === 'TEST';
+  const activeModes =
+    config.mode === 'PROD' && config.testSandboxEnabled && config.groups?.TEST
+      ? ['PROD', 'TEST']
+      : [config.mode];
 
   logger.info('=== BOT WA BIMBINGAN & AI AGENT STARTED ===', {
     mode: config.mode,
+    activePipelines: activeModes,
     dryRun: config.dryRun,
-    targetGroup: groupConfig.jid || groupConfig.nameMatch,
+    targetGroups: activeModes.map((m) => `${m}:${config.groups?.[m]?.jid || config.groups?.[m]?.nameMatch || '-'}`),
     assistantEnabled: Boolean(assistantCfg.enabled),
     assistantDryRun: Boolean(assistantCfg.dryRun),
     team: config.team.map((m) => m.display),
   });
 
-  // Pisahkan file state antara TEST dan PROD agar testing tidak pernah mengganggu sesi PROD!
-  const statePath = path.resolve(process.cwd(), 'data', `state-${config.mode.toLowerCase()}.json`);
-  const sessionStore = new SessionStore(statePath);
   let activeSock = null;
-  let targetGroupJid = groupConfig.jid ? normalizeJid(groupConfig.jid) : null;
   let infoGroupJid = assistantCfg.infoGroup?.jid ? normalizeJid(assistantCfg.infoGroup.jid) : null;
   const ownerDmJid = normalizeJid(assistantCfg.ownerDmJid || '');
   const ownerLidCachePath = path.resolve(process.cwd(), 'data', 'owner-lid.json');
@@ -135,13 +134,12 @@ async function main() {
     logger.info('LID DM owner (280) tersimpan otomatis untuk notifikasi pribadi', { lid: norm });
   }
 
-  let participantMap = new Map();
   let groupDirectory = new Map(); // Map<groupJid, { subject, participantsByJid }>
   let trustedEditorJids = new Set();
   let trustedEditorPhones = new Set();
   let backgroundStarted = false;
 
-  function isTrustedListEditor(info, participantMeta = null) {
+  function isTrustedListEditor(info, participantMeta = null, pipelineIsTestMode = false) {
     if (info.fromMe) return true;
     const candidates = [
       info.participant,
@@ -159,11 +157,17 @@ async function main() {
       }
     }
 
-    // Di mode PROD, kenali juga edit langsung dari anggota tim (Vinito/Agus/Richa) via nama profil/kontak
-    if (!isTestMode) {
+    // Kenali juga teman titipan bimbingan yang sudah di-ACC (agar jika ia menghapus namanya sendiri, dicatat opt-out!)
+    if (titipStore.isTrustedRequester(info)) {
+      return true;
+    }
+
+    // Di jalur PROD, kenali juga edit langsung dari anggota tim (inti + titipan) via nama profil/kontak
+    if (!pipelineIsTestMode) {
       const names = [info.pushName, participantMeta?.notify, participantMeta?.name].filter(Boolean);
+      const currentTeam = titipStore.getMergedTeam(config.team);
       for (const n of names) {
-        if ((config.team || []).some((m) => memberMatchesText(m, n))) {
+        if (currentTeam.some((m) => memberMatchesText(m, n))) {
           return true;
         }
       }
@@ -240,10 +244,14 @@ async function main() {
   }
 
   // Notifikasi PRIBADI bimbingan — HANYA ke DM owner (280), TIDAK PERNAH ke grup infoo!
-  // Utamakan @lid aktif (wajib di WA Web/Baileys 6.7.x untuk akun LID), fallback ke @s.whatsapp.net.
+  // Di Baileys 7.3+, self-chat maupun DM akun LID ditangani native memakai @lid (fallback @s.whatsapp.net).
   async function notifyOwnerPrivate(text) {
     if (!assistantCfg.forwardBimbinganToOwnerDm || (!resolvedOwnerDmLid && !ownerDmJid)) return;
-    const targets = Array.from(new Set([resolvedOwnerDmLid, ownerDmJid].filter(Boolean)));
+    const activeLid = normalizeJid(activeSock?.user?.lid || '');
+    const isSelfOwnerAccount =
+      Boolean(ownerDmJid) && normalizeJid(activeSock?.user?.id || '') === ownerDmJid;
+    const primaryLid = (isSelfOwnerAccount && activeLid) || resolvedOwnerDmLid;
+    const targets = Array.from(new Set([primaryLid, ownerDmJid].filter(Boolean)));
     if (assistantCfg.dryRun) {
       logger.test(`[OWNER DM DRY-RUN -> ${targets[0]}]\n${text}`);
       return;
@@ -334,6 +342,10 @@ async function main() {
   }
 
   const usageLogger = new UsageLogger();
+  const titipStore = new TitipStore({
+    maxApproved: config.rules?.maxTitipApproved ?? 5,
+    maxPending: config.rules?.maxTitipPending ?? 10,
+  });
   const dynamicGroupsPath = path.resolve(process.cwd(), 'data', 'dynamic-groups.json');
   function loadDynamicGroups() {
     try {
@@ -367,14 +379,77 @@ async function main() {
     }
   }
 
+  // Bangun jalur (pipeline) bimbingan yang 100% terisolasi: PROD (state-prod.json) & TEST (state-test.json)
+  const bimbinganPipelines = activeModes.map((modeName) => {
+    const isPipelineTest = modeName === 'TEST';
+    const grpCfg = config.groups?.[modeName] || {};
+    const sndCfg = config.allowedTriggerSenders?.[modeName] || {};
+    const stateFile = path.resolve(process.cwd(), 'data', `state-${modeName.toLowerCase()}.json`);
+    const store = new SessionStore(stateFile);
+    const notifyTag = isPipelineTest ? '🧪 *[TEST]*' : '*[PROD]*';
+
+    const pipeline = {
+      modeName,
+      isTestMode: isPipelineTest,
+      groupConfig: grpCfg,
+      senderConfig: sndCfg,
+      sessionStore: store,
+      groupJid: grpCfg.jid ? normalizeJid(grpCfg.jid) : null,
+      groupSubject: '',
+      participantMap: new Map(),
+      notifyTag,
+      autoLister: null,
+    };
+
+    pipeline.autoLister = new AutoLister({
+      config,
+      sessionStore: store,
+      getTeam: () => titipStore.getMergedTeam(config.team),
+      sendText: async (text) => sendTrackedText(pipeline.groupJid, text),
+      sendPresence: async (presence) => {
+        if (!activeSock || !pipeline.groupJid) return;
+        await activeSock.sendPresenceUpdate(presence, pipeline.groupJid);
+      },
+      markRead: async (msgKey) => {
+        if (!activeSock || !msgKey) return;
+        await activeSock.readMessages([msgKey]);
+      },
+      onNotifyOwner: async (msg) => notifyOwnerPrivate(`${pipeline.notifyTag} ${msg}`),
+      onSessionVerified: !isPipelineTest
+        ? (session) => {
+            const consumed = titipStore.consumeApprovedAfterProdSubmit(session?.addedMembers || []);
+            if (consumed.length > 0) {
+              const names = consumed.map((c) => c.display).join(', ');
+              logger.info('[PROD] Titipan bimbingan 1x pakai otomatis di-reset setelah sesi terverifikasi', {
+                consumed: consumed.map((c) => c.display),
+              });
+              void notifyOwnerPrivate(
+                `*[PROD]* 🧹 *Titipan 1x Pakai Otomatis Di-reset:* ${names}\n_(Supaya minggu depan tidak ikut ter-list otomatis kecuali nitip & di-ACC lagi.)_`
+              );
+            }
+          }
+        : undefined,
+    });
+
+    return pipeline;
+  });
+
+  const prodPipeline = bimbinganPipelines.find((p) => p.modeName === 'PROD') || null;
+  const testPipeline = bimbinganPipelines.find((p) => p.modeName === 'TEST') || null;
+  const primarySessionStore = (prodPipeline || bimbinganPipelines[0])?.sessionStore || null;
+  const secondaryTestSessionStore = prodPipeline && testPipeline ? testPipeline.sessionStore : null;
+
   const waAgent = new WaAgent({
     config,
     geminiRouter,
     scheduleManager,
     reminderStore,
     groupMemory,
-    sessionStore,
+    sessionStore: primarySessionStore,
+    testSessionStore: secondaryTestSessionStore,
+    titipStore,
     usageLogger,
+    onNotifyOwner: async (msg) => notifyOwnerPrivate(msg),
     onDynamicGroupChange: saveDynamicGroup,
     resolveChatName: (jid) => groupDirectory.get(normalizeJid(jid))?.subject || '',
     resolveSenderPhone: (remoteJid, info) => {
@@ -395,25 +470,13 @@ async function main() {
     isSentByBot: (id) => sentByBotIds.has(id),
   });
 
-  const autoLister = new AutoLister({
-    config,
-    sessionStore,
-    sendText: async (text) => sendTrackedText(targetGroupJid, text),
-    sendPresence: async (presence) => {
-      if (!activeSock || !targetGroupJid) return;
-      await activeSock.sendPresenceUpdate(presence, targetGroupJid);
-    },
-    markRead: async (msgKey) => {
-      if (!activeSock || !msgKey) return;
-      await activeSock.readMessages([msgKey]);
-    },
-    onNotifyOwner: async (msg) => notifyOwnerPrivate(msg),
-  });
-
   const client = await createWhatsAppClient({
     config,
     onReady: async (sock) => {
       activeSock = sock;
+      if (ownerDmJid && normalizeJid(sock.user?.id || '') === ownerDmJid && sock.user?.lid) {
+        rememberOwnerDmLid(sock.user.lid);
+      }
 
       const allGroups = await listAllGroups(sock);
       groupDirectory = new Map();
@@ -435,21 +498,35 @@ async function main() {
         process.exit(0);
       }
 
-      // 1) Resolve grup target Bimbingan TA
-      const group = matchGroupFromList(allGroups, groupConfig);
-      if (!group) {
-        logger.error(
-          `Grup target bimbingan tidak ditemukan ("${groupConfig.jid || groupConfig.nameMatch}"). Jalankan "npm run list-groups" untuk melihat JID grup.`
-        );
-      } else {
-        targetGroupJid = normalizeJid(group.id);
-        participantMap = buildParticipantMap(group);
-        logger.info(`Grup target bimbingan terkunci: "${group.subject}"`, {
-          jid: targetGroupJid,
+      // 1) Resolve semua grup target Bimbingan TA (PROD & TEST secara terpisah!)
+      const claimedGroupJids = new Set();
+      for (const pipeline of bimbinganPipelines) {
+        const group = matchGroupFromList(allGroups, pipeline.groupConfig);
+        if (!group) {
+          pipeline.groupJid = null;
+          logger.error(
+            `Grup target bimbingan [${pipeline.modeName}] tidak ditemukan ("${pipeline.groupConfig.jid || pipeline.groupConfig.nameMatch}"). Jalankan "npm run list-groups" untuk melihat JID grup.`
+          );
+          continue;
+        }
+        const normJid = normalizeJid(group.id);
+        if (claimedGroupJids.has(normJid)) {
+          pipeline.groupJid = null;
+          logger.error(
+            `Grup [${pipeline.modeName}] memiliki JID yang sama dengan jalur lain (${normJid}) — dinonaktifkan agar tidak bentrok!`
+          );
+          continue;
+        }
+        claimedGroupJids.add(normJid);
+        pipeline.groupJid = normJid;
+        pipeline.groupSubject = group.subject || '';
+        pipeline.participantMap = buildParticipantMap(group);
+        logger.info(`Grup target bimbingan [${pipeline.modeName}] terkunci: "${group.subject}"`, {
+          jid: pipeline.groupJid,
           members: group.participants?.length || 0,
         });
 
-        if (isTestMode) {
+        if (pipeline.isTestMode) {
           logger.info('Daftar anggota grup testing (gunakan JID ini bila perlu filter ketat):');
           for (const p of group.participants || []) {
             logger.info(`  anggota: ${p.id}`, {
@@ -609,11 +686,14 @@ async function main() {
         if (!info) continue;
 
         // Proteksi pesan lama (mis. saat reconnect)
+        const matchedPipeline = bimbinganPipelines.find(
+          (p) => p.groupJid && p.groupJid === info.remoteJid
+        );
         const ageSec = (Date.now() - info.timestampMs) / 1000;
         const maxAge = config.rules?.maxMessageAgeSeconds ?? 120;
         if (ageSec > maxAge) {
-          if (info.remoteJid === targetGroupJid) {
-            logger.skip(`Abaikan pesan lama (${Math.round(ageSec)}s)`, { id: info.id });
+          if (matchedPipeline) {
+            logger.skip(`Abaikan pesan lama [${matchedPipeline.modeName}] (${Math.round(ageSec)}s)`, { id: info.id });
           }
           continue;
         }
@@ -629,27 +709,37 @@ async function main() {
           }
         }
 
-        // === ROUTE 1: GRUP TARGET BIMBINGAN ===
+        // === ROUTE 1: GRUP TARGET BIMBINGAN (PROD & TEST TERISOLASI PENUH) ===
         let consumedByBimbingan = false;
-        if (targetGroupJid && info.remoteJid === targetGroupJid) {
+        if (matchedPipeline) {
+          const {
+            modeName,
+            isTestMode: pipeIsTest,
+            sessionStore: pipeStore,
+            autoLister: pipeAutoLister,
+            senderConfig: pipeSenderCfg,
+            participantMap: pipeParticipants,
+            notifyTag,
+          } = matchedPipeline;
+
           // Tangani revoke (pesan dihapus)
           if (info.isRevoke) {
-            const active = sessionStore.getActiveSession();
+            const active = pipeStore.getActiveSession();
             if (active && active.triggerMsgId === info.revokedId && active.status !== 'SUBMITTED') {
-              autoLister.cancelPending('TRIGGER_REVOKED');
-              sessionStore.closeSession('TRIGGER_REVOKED');
-              logger.warn('Pesan pembuka list dihapus oleh pengirim. Sesi dibatalkan.');
+              pipeAutoLister.cancelPending('TRIGGER_REVOKED');
+              pipeStore.closeSession('TRIGGER_REVOKED');
+              logger.warn(`[${modeName}] Pesan pembuka list dihapus oleh pengirim. Sesi dibatalkan.`);
             }
             continue;
           }
 
           // Jika WA Utama sendiri mengirim list secara manual, sinkronkan state
           if (info.fromMe) {
-            const active = sessionStore.getActiveSession();
+            const active = pipeStore.getActiveSession();
             if (active && active.status !== 'CLOSED' && info.text) {
               const parsedSelf = parseListMessage(info.text);
               if (parsedSelf.hasAnySlot) {
-                autoLister.handleIncomingListUpdate({
+                pipeAutoLister.handleIncomingListUpdate({
                   msgId: info.id,
                   text: info.text,
                   parsed: parsedSelf,
@@ -659,21 +749,21 @@ async function main() {
               }
             }
           } else {
-            const participantMeta = participantMap.get(info.participant) || null;
-            const allowedTrigger = isTriggerSender(info, senderConfig, participantMeta);
-            const activeSession = sessionStore.getActiveSession();
+            const participantMeta = pipeParticipants.get(info.participant) || null;
+            const allowedTrigger = isTriggerSender(info, pipeSenderCfg, participantMeta);
+            const activeSession = pipeStore.getActiveSession();
             const decision = classifyMessage({
               info,
               isAllowedTriggerSender: allowedTrigger,
-              isTestMode,
+              isTestMode: pipeIsTest,
               activeSession,
-              team: config.team,
+              team: titipStore.getMergedTeam(config.team),
             });
 
             switch (decision.type) {
               case 'OPEN_LIST': {
                 consumedByBimbingan = true;
-                logger.list('=== PEMBUKA LIST BIMBINGAN TERDETEKSI ===', {
+                logger.list(`=== [${modeName}] PEMBUKA LIST BIMBINGAN TERDETEKSI ===`, {
                   sender: info.pushName || info.participant,
                   sections: decision.parsed.sections.map((s) => ({
                     title: s.title || 'utama',
@@ -683,19 +773,19 @@ async function main() {
                 });
 
                 void notifyOwnerPrivate(
-                  `📢 *Bimbingan TA Dibuka!* (${info.pushName || info.participant})\n` +
+                  `${notifyTag} 📢 *Bimbingan TA Dibuka!* (${info.pushName || info.participant})\n` +
                     `${info.text.slice(0, 500)}`
                 );
 
-                sessionStore.openSession({
+                pipeStore.openSession({
                   msgId: info.id,
                   parsed: decision.parsed,
                   timestampMs: info.timestampMs,
                   senderJid: info.participant,
                   groupJid: info.remoteJid,
-                  mode: config.mode,
+                  mode: modeName,
                 });
-                autoLister.scheduleAttempt({ isCorrection: false, triggerMsgKey: msg.key });
+                pipeAutoLister.scheduleAttempt({ isCorrection: false, triggerMsgKey: msg.key });
                 break;
               }
 
@@ -703,17 +793,17 @@ async function main() {
               case 'LECTURER_LIST_UPDATE': {
                 consumedByBimbingan = true;
                 const isOfficial = decision.type === 'LECTURER_LIST_UPDATE';
-                const trustedEditor = isTrustedListEditor(info, participantMeta);
+                const trustedEditor = isTrustedListEditor(info, participantMeta, pipeIsTest);
                 logger.info(
                   isOfficial
-                    ? 'Dosen mengirim update/koreksi list resmi.'
-                    : `Update list dari ${info.pushName || info.participant}`,
+                    ? `[${modeName}] Dosen mengirim update/koreksi list resmi.`
+                    : `[${modeName}] Update list dari ${info.pushName || info.participant}`,
                   {
                     filledSlots: decision.parsed.sections.reduce((n, s) => n + s.filledCount, 0),
                     trustedEditor,
                   }
                 );
-                autoLister.handleIncomingListUpdate({
+                pipeAutoLister.handleIncomingListUpdate({
                   msgId: info.id,
                   text: info.text,
                   parsed: decision.parsed,
@@ -728,13 +818,13 @@ async function main() {
 
               case 'STOP_AT_NUMBER': {
                 consumedByBimbingan = true;
-                const active = sessionStore.getActiveSession();
+                const active = pipeStore.getActiveSession();
                 if (active && active.status !== 'CLOSED') {
                   active.hardCapQuota = decision.stopAtNumber;
-                  sessionStore.save();
-                  logger.warn(`Batas kuota diperbarui dosen: Stop di nomor ${decision.stopAtNumber}.`);
+                  pipeStore.save();
+                  logger.warn(`[${modeName}] Batas kuota diperbarui dosen: Stop di nomor ${decision.stopAtNumber}.`);
                   void notifyOwnerPrivate(
-                    `🛑 *Info Bimbingan:* Batas kuota diperbarui menjadi *Stop di nomor ${decision.stopAtNumber}*.`
+                    `${notifyTag} 🛑 *Info Bimbingan:* Batas kuota diperbarui menjadi *Stop di nomor ${decision.stopAtNumber}*.`
                   );
                 }
                 break;
@@ -742,34 +832,34 @@ async function main() {
 
               case 'CLOSE_SESSION': {
                 consumedByBimbingan = true;
-                autoLister.cancelPending(decision.reason);
-                sessionStore.closeSession(decision.reason);
-                logger.warn(`Sesi ditutup oleh pengirim (${decision.reason}).`, {
+                pipeAutoLister.cancelPending(decision.reason);
+                pipeStore.closeSession(decision.reason);
+                logger.warn(`[${modeName}] Sesi ditutup oleh pengirim (${decision.reason}).`, {
                   preview: info.text.slice(0, 120),
                 });
                 void notifyOwnerPrivate(
-                  `🔒 *Sesi Bimbingan Ditutup* (${decision.reason}):\n${info.text.slice(0, 300)}`
+                  `${notifyTag} 🔒 *Sesi Bimbingan Ditutup* (${decision.reason}):\n${info.text.slice(0, 300)}`
                 );
                 break;
               }
 
               case 'IMPORTANT_INFO': {
                 logger.warn(
-                  `INFO PENTING [${decision.reason}] dari ${info.pushName || info.participant}:`,
+                  `[${modeName}] INFO PENTING [${decision.reason}] dari ${info.pushName || info.participant}:`,
                   { text: info.text.slice(0, 220) }
                 );
                 beep(config.rules?.beepsOnAction, 1);
                 // Kirim HANYA ke DM pribadi owner (+62 857-8567-2280), TIDAK PERNAH ke grup infoo!
                 void notifyOwnerPrivate(
-                  `📌 *Info Penting Bimbingan [${decision.reason}]*\n` +
+                  `${notifyTag} 📌 *Info Penting Bimbingan [${decision.reason}]*\n` +
                     `Dari: ${info.pushName || info.participant}\n\n${info.text.slice(0, 900)}`
                 );
                 break;
               }
 
               default: {
-                if (isTestMode && info.text) {
-                  logger.skip(`Abaikan [${decision.reason}]`, {
+                if (pipeIsTest && info.text) {
+                  logger.skip(`[${modeName}] Abaikan [${decision.reason}]`, {
                     sender: info.pushName || info.participant,
                     preview: info.text.slice(0, 80),
                   });
@@ -782,9 +872,30 @@ async function main() {
 
         // === ROUTE 2: AI AGENT, JADWAL UMM, & REMINDER ===
         // Grup Bimbingan TA (PROD) tidak pernah diteruskan ke WaAgent (3 lapis proteksi).
-        const isProdBimbinganGroup = !isTestMode && targetGroupJid && info.remoteJid === targetGroupJid;
+        const isProdBimbinganGroup = Boolean(prodPipeline?.groupJid && info.remoteJid === prodPipeline.groupJid);
         if (!consumedByBimbingan && !isProdBimbinganGroup && assistantCfg.enabled) {
-          await waAgent.handleMessage(info);
+          const handledByAgent = await waAgent.handleMessage(info);
+          // Diagnostik khusus di grup testing (bot wa) jika pesan media/non-teks tidak terpicu AI Agent
+          if (
+            !handledByAgent &&
+            testPipeline?.groupJid &&
+            info.remoteJid === testPipeline.groupJid &&
+            !info.fromMe &&
+            !info.isReaction &&
+            !info.text
+          ) {
+            logger.skip('Media/non-teks di grup testing tidak memicu AI Agent', {
+              sender: info.pushName || info.participant,
+              rawKeys: info.rawMessageKeys,
+              unwrappedKeys: info.unwrappedKeys,
+              hasSticker: info.hasSticker,
+              hasVideo: info.hasVideo,
+              hasAudio: info.hasAudio,
+              hasImage: info.hasImage,
+              quotedId: info.quotedId || null,
+              quotedParticipant: info.quotedParticipant || null,
+            });
+          }
         }
       }
     },
@@ -797,8 +908,9 @@ async function main() {
             id: upd.key.id,
           });
         }
-        if (!targetGroupJid) continue;
-        if (normalizeJid(upd?.key?.remoteJid || '') !== targetGroupJid) continue;
+        const updJid = normalizeJid(upd?.key?.remoteJid || '');
+        const updPipeline = bimbinganPipelines.find((p) => p.groupJid && p.groupJid === updJid);
+        if (!updPipeline) continue;
         if (upd?.update?.message) {
           const fakeMsg = {
             key: upd.key,
@@ -807,21 +919,21 @@ async function main() {
           };
           const info = extractMessageInfo(fakeMsg);
           if (info?.text) {
-            logger.info('Pesan di grup target di-edit', {
+            logger.info(`[${updPipeline.modeName}] Pesan di grup target di-edit`, {
               id: info.id,
               preview: info.text.slice(0, 120),
             });
-            const active = sessionStore.getActiveSession();
+            const active = updPipeline.sessionStore.getActiveSession();
             if (active && active.triggerMsgId === info.id && active.status !== 'SUBMITTED') {
               const parsed = parseListMessage(info.text);
               if (parsed.sections.length > 0) {
-                sessionStore.updateSnapshot({
+                updPipeline.sessionStore.updateSnapshot({
                   msgId: info.id,
                   text: info.text,
                   parsed,
                   force: true,
                 });
-                autoLister.scheduleAttempt({ isCorrection: false });
+                updPipeline.autoLister.scheduleAttempt({ isCorrection: false });
               }
             }
           }
@@ -832,7 +944,9 @@ async function main() {
 
   const shutdown = () => {
     logger.info('Menghentikan bot dengan aman...');
-    autoLister.cancelPending('SHUTDOWN');
+    for (const p of bimbinganPipelines) {
+      p.autoLister?.cancelPending('SHUTDOWN');
+    }
     scheduleManager.stopWatchers();
     reminderStore.stop();
     client.stop();

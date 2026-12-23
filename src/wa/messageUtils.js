@@ -51,6 +51,22 @@ export function unwrapMessage(message) {
       current = current.editedMessage.message;
       continue;
     }
+    if (current.lottieStickerMessage?.message) {
+      current = current.lottieStickerMessage.message;
+      continue;
+    }
+    if (current.audioStickerMessage?.message) {
+      current = current.audioStickerMessage.message;
+      continue;
+    }
+    if (current.groupMentionedMessage?.message) {
+      current = current.groupMentionedMessage.message;
+      continue;
+    }
+    if (current.associatedChildMessage?.message) {
+      current = current.associatedChildMessage.message;
+      continue;
+    }
     break;
   }
 
@@ -162,6 +178,11 @@ export function extractMessageInfo(msg) {
   const hasImage = Boolean(imgMsg);
   const stickerMsg = targetContent?.stickerMessage || null;
   const hasSticker = Boolean(stickerMsg);
+  const stickerAudioMsg = stickerMsg?.audioMessage || null;
+  const hasStickerAudio = Boolean(stickerAudioMsg);
+  const stickerAudioRawMsg = hasStickerAudio
+    ? { key: { ...msg.key }, message: { audioMessage: stickerAudioMsg } }
+    : null;
   const videoMsg = targetContent?.videoMessage || targetContent?.ptvMessage || null;
   const hasVideo = Boolean(videoMsg);
   const audioMsg = targetContent?.audioMessage || null;
@@ -170,6 +191,8 @@ export function extractMessageInfo(msg) {
   const hasQuotedImage = Boolean(quotedImgMsg);
   const quotedStickerMsg = quotedRaw?.stickerMessage || null;
   const hasQuotedSticker = Boolean(quotedStickerMsg);
+  const quotedStickerAudioMsg = quotedStickerMsg?.audioMessage || null;
+  const hasQuotedStickerAudio = Boolean(quotedStickerAudioMsg);
   const quotedVideoMsg = quotedRaw?.videoMessage || quotedRaw?.ptvMessage || null;
   const hasQuotedVideo = Boolean(quotedVideoMsg);
   const quotedAudioMsg = quotedRaw?.audioMessage || null;
@@ -185,6 +208,10 @@ export function extractMessageInfo(msg) {
           },
           message: quotedRaw,
         }
+      : null;
+  const quotedStickerAudioRawMsg =
+    hasQuotedStickerAudio && quotedRawMsg
+      ? { key: { ...quotedRawMsg.key }, message: { audioMessage: quotedStickerAudioMsg } }
       : null;
 
   const senderPn = normalizeJid(msg.key.senderPn || msg.key.participantPn || '');
@@ -219,6 +246,9 @@ export function extractMessageInfo(msg) {
     hasSticker,
     stickerMimeType: stickerMsg?.mimetype || 'image/webp',
     stickerIsAnimated: Boolean(stickerMsg?.isAnimated),
+    hasStickerAudio,
+    stickerAudioMimeType: stickerAudioMsg?.mimetype || 'audio/ogg',
+    stickerAudioRawMsg,
     hasVideo,
     videoMimeType: videoMsg?.mimetype || 'video/mp4',
     videoSeconds: toSafeNumber(videoMsg?.seconds),
@@ -234,6 +264,9 @@ export function extractMessageInfo(msg) {
     hasQuotedSticker,
     quotedStickerMimeType: quotedStickerMsg?.mimetype || 'image/webp',
     quotedStickerIsAnimated: Boolean(quotedStickerMsg?.isAnimated),
+    hasQuotedStickerAudio,
+    quotedStickerAudioMimeType: quotedStickerAudioMsg?.mimetype || 'audio/ogg',
+    quotedStickerAudioRawMsg,
     hasQuotedVideo,
     quotedVideoMimeType: quotedVideoMsg?.mimetype || 'video/mp4',
     quotedVideoFileLength: toSafeNumber(quotedVideoMsg?.fileLength),
@@ -245,6 +278,8 @@ export function extractMessageInfo(msg) {
     quotedParticipant: normalizeJid(contextInfo?.participant || ''),
     quotedId: contextInfo?.stanzaId || '',
     mentionedJids: (contextInfo?.mentionedJid || []).map(normalizeJid),
+    rawMessageKeys: Object.keys(msg.message || {}),
+    unwrappedKeys: Object.keys(targetContent || {}),
     raw: msg,
   };
 }
@@ -339,6 +374,33 @@ export function sanitizeQuotedForSend(quotedRaw) {
       key: { ...quotedRaw.key },
       ...(quotedRaw.participant ? { participant: quotedRaw.participant } : {}),
       message: { audioMessage: cleanAud },
+    };
+  }
+
+  const stkr = content.stickerMessage;
+  if (stkr && (stkr.audioMessage || stkr.contextInfo)) {
+    const cleanStkr = {};
+    for (const field of [
+      'url',
+      'fileSha256',
+      'fileEncSha256',
+      'mediaKey',
+      'mimetype',
+      'height',
+      'width',
+      'directPath',
+      'fileLength',
+      'isAnimated',
+      'isLottie',
+    ]) {
+      if (stkr[field] !== undefined && stkr[field] !== null) {
+        cleanStkr[field] = stkr[field];
+      }
+    }
+    return {
+      key: { ...quotedRaw.key },
+      ...(quotedRaw.participant ? { participant: quotedRaw.participant } : {}),
+      message: { stickerMessage: cleanStkr },
     };
   }
 

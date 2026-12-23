@@ -16,6 +16,8 @@ import {
 import { WaAgent } from '../src/ai/waAgent.js';
 import { GroupMemory } from '../src/services/groupMemory.js';
 import { UsageLogger } from '../src/utils/usageLogger.js';
+import { TitipStore } from '../src/services/titipStore.js';
+import { AutoLister } from '../src/engine/autoLister.js';
 import { SessionStore } from '../src/engine/sessionStore.js';
 import { extractMessageInfo, sanitizeQuotedForSend } from '../src/wa/messageUtils.js';
 import { parseListMessage } from '../src/engine/listParser.js';
@@ -1135,6 +1137,402 @@ try {
     assert.equal(cleanedAud.message.audioMessage.ptt, true);
     assert.equal(cleanedAud.message.audioMessage.contextInfo, undefined);
     assert.ok(rawAudioReply.message.audioMessage.contextInfo);
+
+    // (g) Baileys 7.3+ audioStickerMessage (stiker bermusik!) -> unwrap visual + unduh trek audio & fallback ke audio bila visual animasi ditolak!
+    const rawSoundSticker = {
+      key: { id: 'm-snd-stkr', remoteJid: 'test-media@g.us', fromMe: false, participant: '6280000000001@s.whatsapp.net' },
+      pushName: 'Owner',
+      messageTimestamp: Math.floor(Date.now() / 1000),
+      message: {
+        audioStickerMessage: {
+          message: {
+            stickerMessage: {
+              mimetype: 'image/webp',
+              isAnimated: true,
+              audioMessage: {
+                mimetype: 'audio/ogg; codecs=opus',
+                seconds: 4,
+              },
+              contextInfo: {
+                stanzaId: 'm-bot-1',
+                participant: '6280000000002@s.whatsapp.net',
+                quotedMessage: { conversation: 'two thumbs down' },
+              },
+            },
+          },
+        },
+      },
+    };
+    const infoSndStkr = extractMessageInfo(rawSoundSticker);
+    assert.equal(infoSndStkr.hasSticker, true);
+    assert.equal(infoSndStkr.hasStickerAudio, true);
+    assert.equal(infoSndStkr.quotedId, 'm-bot-1');
+    assert.ok(infoSndStkr.stickerAudioRawMsg?.message?.audioMessage);
+
+    // Simulasikan visual WebP animasi ditolak Gemini -> WAJIB fallback mengirim trek audio (audio/ogg) saja!
+    let soundAttempt = 0;
+    const origGen = mockRouter.generate;
+    mockRouter.generate = async (req) => {
+      soundAttempt++;
+      aiRequests.push(req);
+      if (soundAttempt === 1) {
+        throw new Error('400 animated webp unsupported');
+      }
+      return { text: 'Wkwk denger suaranya langsung ngakak!', modelId: 'gemini-3.5-flash-lite', latencyMs: 80, attemptedCount: 1 };
+    };
+    const okSnd = await agent.handleMessage(infoSndStkr);
+    mockRouter.generate = origGen;
+
+    assert.equal(okSnd, true);
+    // Attempt 1 bawa 3 parts: text + image/webp + audio/ogg
+    assert.equal(aiRequests.at(-2).contents[0].parts.length, 3);
+    assert.equal(aiRequests.at(-2).contents[0].parts[1].inlineData.mimeType, 'image/webp');
+    assert.equal(aiRequests.at(-2).contents[0].parts[2].inlineData.mimeType, 'audio/ogg');
+    // Attempt 2 (fallback) bawa 2 parts: text + audio/ogg saja!
+    assert.equal(aiRequests.at(-1).contents[0].parts.length, 2);
+    assert.equal(aiRequests.at(-1).contents[0].parts[1].inlineData.mimeType, 'audio/ogg');
+
+    // sanitizeQuotedForSend membuang audioMessage & contextInfo dari sound sticker quote
+    const cleanedSndQuote = sanitizeQuotedForSend(rawSoundSticker);
+    assert.equal(cleanedSndQuote.message.stickerMessage.isAnimated, true);
+    assert.equal(cleanedSndQuote.message.stickerMessage.audioMessage, undefined);
+    assert.equal(cleanedSndQuote.message.stickerMessage.contextInfo, undefined);
+  });
+
+  // === 12. Opsi A (Mode Aman Akun Utama): matikan @tag & reply grup, tetap balas !help/!bot/!cari ===
+  await runTest('12. Option A (safe primary-account mode) ignores @mentions & replies in groups, responds only to explicit commands', async () => {
+    const replies = [];
+    const safeAgent = new WaAgent({
+      config: {
+        assistant: {
+          enabled: true,
+          dryRun: false,
+          replyCooldownSeconds: 0,
+          showModelFooter: false,
+          respondToMentionsInGroups: false,
+          respondToRepliesInGroups: false,
+        },
+      },
+      geminiRouter: {
+        isConfigured: () => true,
+        getStatusSummary: () => [],
+        generate: async () => ({ text: 'Jawaban dari !bot', modelId: 'gemini-3.5-flash-lite', latencyMs: 50, attemptedCount: 1 }),
+      },
+      scheduleManager: scheduleMgr,
+      reminderStore: new ReminderStore({ filePath: path.join(tmpRoot, 'safe-rem.json') }),
+      sendMessage: async (jid, text) => {
+        replies.push({ jid, text });
+        return { key: { id: `safe-${replies.length}` } };
+      },
+      sendPresence: async () => {},
+      isSentByBot: (id) => id.startsWith('safe-'),
+    });
+
+    safeAgent.configureIdentity({
+      botJids: ['6280000000001@s.whatsapp.net'],
+      ownerDmJid: '6280000000001@s.whatsapp.net',
+      ownerJids: ['6280000000001@s.whatsapp.net'],
+      allowedGroupJids: ['infoo@g.us'],
+      blockedGroupJids: [],
+    });
+
+    // @tag akun utama di grup -> WAJIB DIAM!
+    const tagHandled = await safeAgent.handleMessage({
+      id: 's-1',
+      remoteJid: 'infoo@g.us',
+      fromMe: false,
+      participant: 'budi@s.whatsapp.net',
+      pushName: 'Budi',
+      text: '@6280000000001 gus jadi ngopi ga?',
+      mentionedJids: ['6280000000001@s.whatsapp.net'],
+    });
+    assert.equal(tagHandled, false);
+
+    // Reply chat akun utama di grup -> WAJIB DIAM!
+    const replyHandled = await safeAgent.handleMessage({
+      id: 's-2',
+      remoteJid: 'infoo@g.us',
+      fromMe: false,
+      participant: 'budi@s.whatsapp.net',
+      pushName: 'Budi',
+      text: 'oke siap gus',
+      quotedId: 'manual-msg-1',
+      quotedParticipant: '6280000000001@s.whatsapp.net',
+      mentionedJids: [],
+    });
+    assert.equal(replyHandled, false);
+
+    // Perintah eksplisit !help & !bot -> TETAP JALAN!
+    const helpHandled = await safeAgent.handleMessage({
+      id: 's-3',
+      remoteJid: 'infoo@g.us',
+      fromMe: false,
+      participant: 'budi@s.whatsapp.net',
+      pushName: 'Budi',
+      text: '!help',
+      mentionedJids: [],
+    });
+    assert.equal(helpHandled, true);
+    assert.doesNotMatch(replies[0].text, /`@tag bot`/);
+
+    const botHandled = await safeAgent.handleMessage({
+      id: 's-4',
+      remoteJid: 'infoo@g.us',
+      fromMe: false,
+      participant: 'budi@s.whatsapp.net',
+      pushName: 'Budi',
+      text: '!bot jelaskan apa itu TCP',
+      mentionedJids: [],
+    });
+    assert.equal(botHandled, true);
+    assert.equal(replies.length, 2);
+
+    // Dual-pipeline !bimbingan di Self-Chat menampilkan status PROD & TEST secara terpisah
+    const prodStore = new SessionStore(path.join(tmpRoot, 'dual-prod.json'));
+    const testStore = new SessionStore(path.join(tmpRoot, 'dual-test.json'));
+    testStore.openSession({
+      msgId: 'test-open-1',
+      parsed: parseListMessage('Bimbingan Kamis:\n1.'),
+      timestampMs: Date.now(),
+      senderJid: 'tester@s.whatsapp.net',
+      groupJid: 'bot-wa@g.us',
+      mode: 'TEST',
+    });
+    testStore.setStatus('SUBMITTED', { targetSection: 'utama', addedMembers: ['Vinito', 'Agus', 'Richa'] });
+    safeAgent.sessionStore = prodStore;
+    safeAgent.testSessionStore = testStore;
+
+    const bimbSelf = await safeAgent.handleMessage({
+      id: 's-5',
+      remoteJid: '6280000000001@s.whatsapp.net',
+      fromMe: true,
+      participant: '6280000000001@s.whatsapp.net',
+      pushName: 'Owner',
+      text: '!bimbingan',
+      mentionedJids: [],
+    });
+    assert.equal(bimbSelf, true);
+    assert.match(replies[2].text, /\[PROD — Bu Nurhay\]/);
+    assert.match(replies[2].text, /Belum ada sesi aktif/);
+    assert.match(replies[2].text, /\[TEST — bot wa\]/);
+    assert.match(replies[2].text, /SUBMITTED/);
+  });
+
+  // === 13. Cara 3: !titip <Nama> -> Owner !acc / !tolak / !batal / !tim + Anti-Spam + Auto-Reset 1x Pakai ===
+  await runTest('13. TitipStore + WaAgent approval workflow (!titip/!acc/!tolak/!batal/!tim), anti-spam & PROD 1x auto-reset', async () => {
+    const coreTeam = [
+      { display: 'Vinito', aliases: ['vinito'] },
+      { display: 'Agus', aliases: ['agus'] },
+      { display: 'Richa', aliases: ['richa'] },
+    ];
+    const titipStore = new TitipStore({
+      filePath: path.join(tmpRoot, 'titip.json'),
+      requestCooldownMs: 60_000,
+    });
+    const sentMsgs = [];
+    const ownerNotifs = [];
+
+    const titipAgent = new WaAgent({
+      config: {
+        team: coreTeam,
+        assistant: {
+          enabled: true,
+          dryRun: false,
+          replyCooldownSeconds: 0,
+          showModelFooter: false,
+          respondToMentionsInGroups: false,
+          respondToRepliesInGroups: false,
+        },
+      },
+      geminiRouter: { isConfigured: () => false, getStatusSummary: () => [] },
+      scheduleManager: scheduleMgr,
+      reminderStore: new ReminderStore({ filePath: path.join(tmpRoot, 'titip-rem.json') }),
+      titipStore,
+      onNotifyOwner: async (msg) => ownerNotifs.push(msg),
+      sendMessage: async (jid, text) => {
+        sentMsgs.push({ jid, text });
+        return { key: { id: `tm-${sentMsgs.length}` } };
+      },
+      sendPresence: async () => {},
+      isSentByBot: (id) => id.startsWith('tm-'),
+    });
+
+    titipAgent.configureIdentity({
+      botJids: ['6280000000001@s.whatsapp.net'],
+      ownerDmJid: '6280000000001@s.whatsapp.net',
+      ownerJids: ['6280000000001@s.whatsapp.net'],
+      allowedGroupJids: ['infoo@g.us'],
+      blockedGroupJids: [],
+    });
+
+    // (a) Orang random kirim DM biasa, !help, atau !batal (padahal tidak punya titipan) -> WAJIB DIAM!
+    assert.equal(
+      await titipAgent.handleMessage({
+        id: 't-rand-1',
+        remoteJid: '6289999999999@s.whatsapp.net',
+        fromMe: false,
+        pushName: 'Random',
+        text: 'halo gus',
+      }),
+      false
+    );
+    assert.equal(
+      await titipAgent.handleMessage({
+        id: 't-rand-2',
+        remoteJid: '6289999999999@s.whatsapp.net',
+        fromMe: false,
+        pushName: 'Random',
+        text: '!batal',
+      }),
+      false
+    );
+    assert.equal(sentMsgs.length, 0);
+    assert.equal(ownerNotifs.length, 0);
+
+    // (b) Teman (Ilham) kirim !titip ilham -> masuk PENDING (belum masuk tim!), notif ke Owner
+    const reqOk = await titipAgent.handleMessage({
+      id: 't-ilham-1',
+      remoteJid: '5550001@lid',
+      senderPn: '628111222333@s.whatsapp.net',
+      fromMe: false,
+      pushName: 'Ilham S',
+      text: '!titip ilham',
+    });
+    assert.equal(reqOk, true);
+    assert.equal(titipStore.getPending().length, 1);
+    assert.equal(titipStore.getApproved().length, 0);
+    assert.equal(titipStore.getMergedTeam(coreTeam).length, 3);
+    assert.equal(ownerNotifs.length, 1);
+    assert.match(ownerNotifs[0], /Permintaan Titip Bimbingan Masuk/);
+    assert.match(ownerNotifs[0], /!acc/);
+
+    // (c) Anti-spam: Ilham langsung spam !titip lagi dalam 60 detik -> DIAM (0 notif baru ke owner!)
+    const msgBeforeSpam = sentMsgs.length;
+    await titipAgent.handleMessage({
+      id: 't-ilham-spam',
+      remoteJid: '5550001@lid',
+      senderPn: '628111222333@s.whatsapp.net',
+      fromMe: false,
+      pushName: 'Ilham S',
+      text: '!titip ilham lagi',
+    });
+    assert.equal(sentMsgs.length, msgBeforeSpam);
+    assert.equal(ownerNotifs.length, 1);
+
+    // (d) Owner cek !tim & ketik !acc di Pesan ke Diri Sendiri -> Ilham disetujui & diberi notif balik!
+    await titipAgent.handleMessage({
+      id: 't-owner-tim',
+      remoteJid: '6280000000001@s.whatsapp.net',
+      fromMe: true,
+      pushName: 'Owner',
+      text: '!tim',
+    });
+    assert.match(sentMsgs.at(-1).text, /Menunggu ACC Kamu \(1\)/);
+
+    await titipAgent.handleMessage({
+      id: 't-owner-acc',
+      remoteJid: '6280000000001@s.whatsapp.net',
+      fromMe: true,
+      pushName: 'Owner',
+      text: '!acc',
+    });
+    assert.equal(titipStore.getPending().length, 0);
+    assert.equal(titipStore.getApproved().length, 1);
+    // Urutan tim: Tim Inti selalu di depan (Vinito, Agus, Richa), baru Ilham!
+    assert.deepEqual(
+      titipStore.getMergedTeam(coreTeam).map((m) => m.display),
+      ['Vinito', 'Agus', 'Richa', 'Ilham']
+    );
+    // Ilham menerima konfirmasi ACC di DM-nya
+    assert.ok(sentMsgs.some((m) => m.jid === '5550001@lid' && /sudah di-ACC Agus/.test(m.text)));
+
+    // (e) Teman kedua (Dina) !titip Dina -> Owner !tolak -> ditolak & tidak masuk daftar
+    await titipAgent.handleMessage({
+      id: 't-dina-1',
+      remoteJid: '5550002@lid',
+      fromMe: false,
+      pushName: 'Dina',
+      text: '!titip Dina',
+    });
+    await titipAgent.handleMessage({
+      id: 't-owner-tolak',
+      remoteJid: '6280000000001@s.whatsapp.net',
+      fromMe: true,
+      pushName: 'Owner',
+      text: '!tolak',
+    });
+    assert.equal(titipStore.getPending().length, 0);
+    assert.deepEqual(
+      titipStore.getMergedTeam(coreTeam).map((m) => m.display),
+      ['Vinito', 'Agus', 'Richa', 'Ilham']
+    );
+    assert.ok(sentMsgs.some((m) => m.jid === '5550002@lid' && /belum bisa di-ACC/.test(m.text)));
+
+    // (f) Ilham sendiri ketik !batal di DM -> batal sendiri, lalu Owner tambahkan langsung pakai !titip Ilham
+    await titipAgent.handleMessage({
+      id: 't-ilham-batal',
+      remoteJid: '5550001@lid',
+      senderPn: '628111222333@s.whatsapp.net',
+      fromMe: false,
+      pushName: 'Ilham S',
+      text: '!batal',
+    });
+    assert.equal(titipStore.getApproved().length, 0);
+
+    await titipAgent.handleMessage({
+      id: 't-owner-direct',
+      remoteJid: '6280000000001@s.whatsapp.net',
+      fromMe: true,
+      pushName: 'Owner',
+      text: '!titip ilham',
+    });
+    assert.equal(titipStore.getApproved().length, 1);
+
+    // (g) AutoLister PROD memasukkan 4 nama (Vinito, Agus, Richa, Ilham), lalu auto-reset 1x pakai setelah terverifikasi!
+    const prodSessionStore = new SessionStore(path.join(tmpRoot, 'prod-titip-state.json'));
+    const sentGroupLists = [];
+    const prodLister = new AutoLister({
+      config: {
+        dryRun: false,
+        team: coreTeam,
+        rules: {
+          jitterMs: [10, 15],
+          postSendWatchSeconds: 0.05,
+          simulateTyping: false,
+          beepsOnAction: false,
+          preferredDays: ['kamis'],
+        },
+      },
+      sessionStore: prodSessionStore,
+      getTeam: () => titipStore.getMergedTeam(coreTeam),
+      sendText: async (text) => {
+        sentGroupLists.push(text);
+        return { key: { id: 'prod-list-1' } };
+      },
+      onSessionVerified: (sess) => {
+        titipStore.consumeApprovedAfterProdSubmit(sess?.addedMembers || []);
+      },
+    });
+    prodSessionStore.openSession({
+      msgId: 'bu-nur-1',
+      parsed: parseListMessage('Assalamualaikum.\nSaya buka bimbingan hr Kamis (kuota maks 10 orang):\n\n1.'),
+      timestampMs: Date.now(),
+      senderJid: 'dosen@lid',
+      groupJid: 'prod@g.us',
+      mode: 'PROD',
+    });
+    prodLister.scheduleAttempt({ isCorrection: false });
+    await new Promise((r) => setTimeout(r, 150));
+
+    assert.equal(sentGroupLists.length, 1);
+    assert.match(sentGroupLists[0], /1\. Vinito/);
+    assert.match(sentGroupLists[0], /4\. Ilham/);
+    // Setelah sesi terverifikasi -> Ilham otomatis di-reset (1x pakai!), Tim Inti tetap aman!
+    assert.equal(titipStore.getApproved().length, 0);
+    assert.deepEqual(
+      titipStore.getMergedTeam(coreTeam).map((m) => m.display),
+      ['Vinito', 'Agus', 'Richa']
+    );
   });
 
   console.log(`\nALL ${passed} AGENT & SCHEDULE TESTS PASSED!`);

@@ -14,6 +14,7 @@ const OWNER_COMMANDS = [
   ...GROUP_COMMANDS,
   'bimbingan', 'update-uas', 'update-uts', 'watch-url', 'log',
   'aktifkan-grup', 'matikan-grup',
+  'titip', 'acc', 'tolak', 'batal', 'tim',
 ];
 
 function extractCommand(text = '', allowedCommands = GROUP_COMMANDS) {
@@ -59,7 +60,10 @@ export class WaAgent {
     reminderStore,
     groupMemory = null,
     sessionStore = null,
+    testSessionStore = null,
+    titipStore = null,
     usageLogger = null,
+    onNotifyOwner = null,
     resolveChatName = null,
     resolveSenderPhone = null,
     onDynamicGroupChange = null,
@@ -75,7 +79,10 @@ export class WaAgent {
     this.reminderStore = reminderStore;
     this.groupMemory = groupMemory;
     this.sessionStore = sessionStore;
+    this.testSessionStore = testSessionStore;
+    this.titipStore = titipStore;
     this.usageLogger = usageLogger;
+    this.onNotifyOwner = onNotifyOwner || (async () => {});
     this.resolveChatName = resolveChatName || (() => '');
     this.resolveSenderPhone = resolveSenderPhone || (() => '');
     this.onDynamicGroupChange = onDynamicGroupChange || (() => {});
@@ -296,15 +303,17 @@ export class WaAgent {
         info.text ||
         (info.hasDocument
           ? `[PDF] ${info.documentFileName}`
-          : info.hasVideo
-            ? '[VIDEO]'
-            : info.hasAudio
-              ? '[AUDIO/VN]'
-              : info.hasSticker
-                ? '[STIKER]'
-                : info.hasImage
-                  ? '[GAMBAR]'
-                  : ''),
+          : info.hasStickerAudio
+            ? '[STIKER BERMUSIK]'
+            : info.hasVideo
+              ? '[VIDEO]'
+              : info.hasAudio
+                ? '[AUDIO/VN]'
+                : info.hasSticker
+                  ? '[STIKER]'
+                  : info.hasImage
+                    ? '[GAMBAR]'
+                    : ''),
       replyText,
     });
   }
@@ -483,23 +492,34 @@ export class WaAgent {
         return true;
       }
 
+      const allowMentionsInGroups = this.config.assistant?.respondToMentionsInGroups !== false;
+      const allowRepliesInGroups = this.config.assistant?.respondToRepliesInGroups !== false;
+
       if (info.fromMe) {
-        // Nomor bot mengetik sendiri di grup -> wajib pakai prefix atau reply pesan bot (tanpa tag orang lain)
+        // Nomor bot mengetik sendiri di grup -> wajib pakai prefix (atau reply jika diizinkan)
         return (
           startsWithAnyCommand(text, GROUP_COMMANDS) ||
-          (this.isReplyingToBot(info) && !this.isMentioningSomeoneElseOnly(info) && text.length > 0)
+          (allowRepliesInGroups &&
+            this.isReplyingToBot(info) &&
+            !this.isMentioningSomeoneElseOnly(info) &&
+            text.length > 0)
         );
       }
 
       // Teman lain (atau nomor utama 280) di grup whitelist:
-      // 1) @tag bot -> jawab
-      // 2) Reply pesan bot (teks, gambar, stiker, video/GIF, maupun audio/VN!) -> jawab HANYA jika TIDAK sedang men-@tag orang lain!
-      // 3) Perintah eksplisit (!help, /help, !cari, dll.) -> jawab
+      // 1) @tag bot -> jawab (hanya jika respondToMentionsInGroups aktif)
+      // 2) Reply pesan bot -> jawab (hanya jika respondToRepliesInGroups aktif & tidak men-@tag orang lain)
+      // 3) Perintah eksplisit (!help, /help, !cari, !bot, dll.) -> jawab
       // Chat biasa lainnya -> DIAM!
       const hasContent =
         text.length > 0 || info.hasImage || info.hasSticker || info.hasVideo || info.hasAudio;
-      if (this.isMentioningBot(info)) return true;
-      if (this.isReplyingToBot(info) && !this.isMentioningSomeoneElseOnly(info) && hasContent) {
+      if (allowMentionsInGroups && this.isMentioningBot(info)) return true;
+      if (
+        allowRepliesInGroups &&
+        this.isReplyingToBot(info) &&
+        !this.isMentioningSomeoneElseOnly(info) &&
+        hasContent
+      ) {
         return true;
       }
       if (startsWithAnyCommand(text, GROUP_COMMANDS)) return true;
@@ -548,6 +568,21 @@ export class WaAgent {
 
     const scope = this.resolveScope(info);
     if (!scope) {
+      // Cara 3: Izinkan teman mengirim "!titip <Nama>" atau "!batal" via DM ke 280 -> WAJIB tunggu ACC owner!
+      // Semua DM non-owner selain itu TETAP 100% diabaikan.
+      if (
+        this.titipStore &&
+        !info.remoteJid.endsWith('@g.us') &&
+        !info.fromMe &&
+        !this.isSentByBot(info.id) &&
+        info.text
+      ) {
+        const titipCmd = extractCommand(info.text.trim(), ['titip', 'batal']);
+        if (titipCmd) {
+          return this.handleExternalTitipCommand(info, titipCmd);
+        }
+      }
+
       if (!info.remoteJid.endsWith('@g.us') && !this.isSentByBot(info.id) && (info.text || info.hasDocument)) {
         logger.skip('DM non-owner diabaikan', {
           remoteJid: info.remoteJid,
@@ -682,7 +717,9 @@ export class WaAgent {
       '`!reminder hapus` 1 — Batalkan pengingat berdasarkan nomor',
       '',
       '*AI Agent & Sistem*',
-      '`@tag bot` <pertanyaan> — Tanya bebas ke AI (bisa juga reply pesan bot)',
+      ...(this.config.assistant?.respondToMentionsInGroups !== false
+        ? ['`@tag bot` <pertanyaan> — Tanya bebas ke AI (bisa juga reply pesan bot)']
+        : []),
       '`!bot` <pertanyaan> — Tanya AI lewat prefix',
       '`!rangkum` 15 — Minta AI merangkum obrolan terakhir di grup ini',
       '`!model` — Cek status & cooldown semua model AI fallback',
@@ -693,6 +730,10 @@ export class WaAgent {
       lines.push('');
       lines.push('*Khusus Owner (Pribadi)*');
       lines.push('`!bimbingan` — Cek status sesi bimbingan Bu Nurhay terakhir');
+      lines.push('`!tim` — Lihat tim inti + daftar titipan & permintaan menunggu ACC');
+      lines.push('`!titip` Ilham — Langsung tambahkan nama titipan (1x pakai, auto-reset habis bimbingan)');
+      lines.push('`!acc` / `!tolak` [nama/nomor/all] — Setujui atau tolak permintaan `!titip` dari teman');
+      lines.push('`!batal` Ilham / all — Hapus nama dari daftar titipan');
       lines.push('`!log` 5 — Lihat jejak pemakai bot terakhir (juga tersimpan di `logs/log.txt`)');
       lines.push('`!aktifkan-grup` / `!matikan-grup` — Aktifkan atau nonaktifkan bot di grup tempat perintah dikirim');
       lines.push('`!update-uas` / `!update-uts` — Kirim bersama PDF jadwal untuk parse & siarkan ke grup infoo');
@@ -703,6 +744,74 @@ export class WaAgent {
     }
 
     return lines.join('\n');
+  }
+
+  async handleExternalTitipCommand(info, { cmd, arg }) {
+    const senderLabel = info.pushName || jidToPhone(info.senderPn || info.remoteJid) || 'Teman';
+    const senderPhone = jidToPhone(info.senderPn || info.remoteJidAlt || '');
+
+    if (cmd === 'batal') {
+      if (!this.titipStore.hasEntryForRequester(info)) {
+        // Orang random yang tidak punya titipan mengetik !batal -> tetap diam 100%!
+        return false;
+      }
+      const res = this.titipStore.cancelByRequester(info, arg);
+      if (!res.ok) return false;
+
+      const replyText = `✅ Titipan bimbingan atas nama *${res.entry.display}* sudah dibatalkan.`;
+      await this.replyWithTyping(info.remoteJid, replyText, info.raw);
+      this.recordUsage(info, 'titip_dm', { action: 'TITIP_CANCEL_SELF', replyText });
+      void this.onNotifyOwner(
+        `ℹ️ *Titipan Dibatalkan Pengirim:*\n• Nama: *${res.entry.display}*\n• Oleh: ${senderLabel}${senderPhone ? ` (+${senderPhone})` : ''}`
+      ).catch(() => {});
+      return true;
+    }
+
+    // cmd === 'titip'
+    const res = this.titipStore.requestTitip({
+      rawName: arg,
+      requesterJid: info.remoteJid,
+      requesterPn: info.senderPn || info.remoteJidAlt || '',
+      requesterName: senderLabel,
+      coreTeam: this.config.team || [],
+    });
+
+    if (!res.ok) {
+      // Jika kena rate-limit anti-spam -> DIAM total supaya spammer tidak dipancing!
+      if (res.rateLimited) {
+        logger.skip('Permintaan !titip terkena rate-limit anti-spam', { sender: senderLabel });
+        return true;
+      }
+      await this.replyWithTyping(info.remoteJid, `⚠️ ${res.error}`, info.raw);
+      return true;
+    }
+
+    const replyText =
+      `⏳ Permintaan titip bimbingan atas nama *${res.entry.display}* sudah diteruskan ke Agus. Tunggu konfirmasi ACC ya!\n` +
+      `_(Ketik \`!batal\` di chat ini kapan saja jika tidak jadi ikut.)_`;
+    await this.replyWithTyping(info.remoteJid, replyText, info.raw);
+    this.recordUsage(info, 'titip_dm', { action: `TITIP_REQ:${res.entry.display}`, replyText });
+
+    void this.onNotifyOwner(
+      `🙋 *Permintaan Titip Bimbingan Masuk!*\n` +
+        `• Nama di list: *${res.entry.display}*\n` +
+        `• Dari: ${senderLabel}${senderPhone ? ` (+${senderPhone})` : ''}\n` +
+        `• Sifat: 1x pakai (otomatis reset setelah bimbingan terkirim)\n\n` +
+        `Balas di chat ini:\n` +
+        `• \`!acc\` (atau \`!acc ${res.entry.display}\`) — Setujui\n` +
+        `• \`!tolak\` (atau \`!tolak ${res.entry.display}\`) — Tolak`
+    ).catch(() => {});
+
+    return true;
+  }
+
+  formatActiveTeamOrder() {
+    const merged = this.titipStore
+      ? this.titipStore.getMergedTeam(this.config.team || [])
+      : this.config.team || [];
+    return merged
+      .map((m, i) => `${i + 1}. ${m.display}${m.isTitip ? ' _(titipan 1x)_' : ''}`)
+      .join('\n');
   }
 
   async handleDeterministicCommands(info, scope, text) {
@@ -1029,31 +1138,179 @@ export class WaAgent {
       return true;
     }
 
-    // !bimbingan -> STRICT OWNER ONLY (DM 280 & Self-Chat 5559)!
+    // !bimbingan -> STRICT OWNER ONLY (DM 280 / Self-Chat)!
     if (cmd === 'bimbingan') {
       if (!this.isOwnerScope(scope)) {
         await sendCmdReply('🔒 Info bimbingan bersifat pribadi dan tidak dapat diakses dari grup ini.');
         return true;
       }
-      const active = this.sessionStore?.getActiveSession();
-      if (!active) {
+      const formatSessionBlock = (title, active) => {
+        if (!active) return `${title}\n• _(Belum ada sesi aktif)_`;
+        return [
+          title,
+          `• Status: *${active.status}*`,
+          `• Seksi target: ${active.targetSection || '-'}`,
+          `• Anggota ditambahkan: ${(active.addedMembers || []).join(', ') || '-'}`,
+          (active.optOutMembers || []).length > 0
+            ? `• Opt-out / batal: ${active.optOutMembers.join(', ')}`
+            : null,
+          `• Dibuka: ${formatWibDateTime(active.openedAt)}`,
+          active.submittedAt ? `• Terkirim: ${formatWibDateTime(active.submittedAt)}` : null,
+        ]
+          .filter(Boolean)
+          .join('\n');
+      };
+
+      const activeProd = this.sessionStore?.getActiveSession();
+      const activeTest = this.testSessionStore?.getActiveSession();
+      if (!activeProd && !activeTest) {
         await sendCmdReply('Belum ada catatan sesi bimbingan aktif di state bot saat ini.');
         return true;
       }
-      const summary = [
-        '📋 *Status Sesi Bimbingan Terakhir (Pribadi)*',
-        `• Status: *${active.status}*`,
-        `• Seksi target: ${active.targetSection || '-'}`,
-        `• Anggota ditambahkan: ${(active.addedMembers || []).join(', ') || '-'}`,
-        (active.optOutMembers || []).length > 0
-          ? `• Opt-out / batal: ${active.optOutMembers.join(', ')}`
-          : null,
-        `• Dibuka: ${formatWibDateTime(active.openedAt)}`,
-        active.submittedAt ? `• Terkirim: ${formatWibDateTime(active.submittedAt)}` : null,
-      ]
-        .filter(Boolean)
-        .join('\n');
-      await sendCmdReply(summary);
+      const blocks = [];
+      if (this.testSessionStore) {
+        blocks.push(formatSessionBlock('📋 *Status Bimbingan [PROD — Bu Nurhay]*', activeProd));
+        blocks.push(formatSessionBlock('🧪 *Status Sandbox [TEST — bot wa]*', activeTest));
+      } else {
+        blocks.push(formatSessionBlock('📋 *Status Sesi Bimbingan Terakhir (Pribadi)*', activeProd));
+      }
+      await sendCmdReply(blocks.join('\n\n'));
+      return true;
+    }
+
+    // !tim -> STRICT OWNER ONLY: tampilkan Tim Inti + Titipan Disetujui + Menunggu ACC
+    if (cmd === 'tim') {
+      if (!this.isOwnerScope(scope)) {
+        await sendCmdReply('🔒 Daftar tim bimbingan bersifat pribadi (khusus owner).');
+        return true;
+      }
+      const coreNames = (this.config.team || []).map((m) => m.display);
+      const approved = this.titipStore ? this.titipStore.getApproved() : [];
+      const pending = this.titipStore ? this.titipStore.getPending() : [];
+
+      const lines = [
+        '👥 *Daftar Auto-List Bimbingan TA*',
+        '',
+        `*Tim Inti (Permanen — Prioritas Utama):*`,
+        coreNames.map((n, i) => `${i + 1}. ${n}`).join('\n') || '-',
+        '',
+        `*Titipan Disetujui (1x Pakai · Auto-Reset Habis PROD):*`,
+        approved.length > 0
+          ? approved
+              .map(
+                (a, i) =>
+                  `${i + 1}. *${a.display}*${a.requesterName ? ` _(dari ${a.requesterName})_` : ''}`
+              )
+              .join('\n')
+          : '_(Belum ada titipan aktif)_',
+      ];
+      if (pending.length > 0) {
+        lines.push('');
+        lines.push(`*⏳ Menunggu ACC Kamu (${pending.length}):*`);
+        lines.push(
+          pending
+            .map(
+              (p, i) =>
+                `${i + 1}. *${p.display}* — dari ${p.requesterName || jidToPhone(p.requesterPn || p.requesterJid)}`
+            )
+            .join('\n')
+        );
+        lines.push('_Ketik `!acc 1` / `!acc all` untuk menyetujui, atau `!tolak 1` untuk menolak._');
+      }
+      await sendCmdReply(lines.join('\n'));
+      return true;
+    }
+
+    // !titip <Nama> (Owner) -> langsung masukkan ke daftar approved (1x pakai)
+    if (cmd === 'titip') {
+      if (!this.isOwnerScope(scope) || !this.titipStore) return false;
+      const res = this.titipStore.addDirectApproved({
+        rawName: arg,
+        requesterName: 'Agus (Owner)',
+        coreTeam: this.config.team || [],
+      });
+      if (!res.ok) {
+        await sendCmdReply(`⚠️ ${res.error}`);
+        return true;
+      }
+      await sendCmdReply(
+        `✅ *${res.entry.display}* ditambahkan ke daftar auto-list bimbingan *(1x pakai — otomatis reset setelah sesi PROD terkirim)*.\n\n*Urutan list saat ini:*\n${this.formatActiveTeamOrder()}`
+      );
+      if (res.promotedFromPending && res.entry.requesterJid) {
+        try {
+          await this.sendMessage(
+            res.entry.requesterJid,
+            `✅ Titip bimbingan atas nama *${res.entry.display}* sudah di-ACC Agus! Nama kamu akan otomatis ikut dimasukkan saat Bu Nurhay buka list berikutnya (1x pakai). Ketik \`!batal\` di sini jika mendadak tidak bisa hadir.`
+          );
+        } catch {
+          // abaikan gagal DM balik ke teman
+        }
+      }
+      return true;
+    }
+
+    // !acc [nama|nomor|all] -> OWNER ONLY: setujui permintaan titip
+    if (cmd === 'acc') {
+      if (!this.isOwnerScope(scope) || !this.titipStore) return false;
+      const res = this.titipStore.approve(arg);
+      if (!res.ok) {
+        await sendCmdReply(`⚠️ ${res.error}`);
+        return true;
+      }
+      const names = res.entries.map((e) => `*${e.display}*`).join(', ');
+      await sendCmdReply(
+        `✅ Disetujui: ${names} *(1x pakai — otomatis reset setelah bimbingan PROD terkirim)*.\n\n*Urutan list saat ini:*\n${this.formatActiveTeamOrder()}`
+      );
+      for (const e of res.entries) {
+        if (!e.requesterJid) continue;
+        try {
+          await this.sendMessage(
+            e.requesterJid,
+            `✅ Titip bimbingan atas nama *${e.display}* sudah di-ACC Agus! Nama kamu akan otomatis ikut dimasukkan saat Bu Nurhay buka list berikutnya (1x pakai).\n_(Ketik \`!batal\` di chat ini jika mendadak berhalangan hadir.)_`
+          );
+        } catch (err) {
+          logger.warn('Gagal mengirim notif ACC ke pengirim titip', { err: err.message });
+        }
+      }
+      return true;
+    }
+
+    // !tolak [nama|nomor|all] -> OWNER ONLY: tolak permintaan titip
+    if (cmd === 'tolak') {
+      if (!this.isOwnerScope(scope) || !this.titipStore) return false;
+      const res = this.titipStore.reject(arg);
+      if (!res.ok) {
+        await sendCmdReply(`⚠️ ${res.error}`);
+        return true;
+      }
+      const names = res.entries.map((e) => `*${e.display}*`).join(', ');
+      await sendCmdReply(`❌ Permintaan titip ditolak: ${names}.`);
+      for (const e of res.entries) {
+        if (!e.requesterJid) continue;
+        try {
+          await this.sendMessage(
+            e.requesterJid,
+            `❌ Maaf, permintaan titip bimbingan atas nama *${e.display}* belum bisa di-ACC kali ini.`
+          );
+        } catch (err) {
+          logger.warn('Gagal mengirim notif tolak ke pengirim titip', { err: err.message });
+        }
+      }
+      return true;
+    }
+
+    // !batal <nama|all> -> OWNER ONLY: hapus dari daftar titipan / pending
+    if (cmd === 'batal') {
+      if (!this.isOwnerScope(scope) || !this.titipStore) return false;
+      const res = this.titipStore.cancelByOwner(arg);
+      if (!res.ok) {
+        await sendCmdReply(`⚠️ ${res.error}`);
+        return true;
+      }
+      const names = res.entries.map((e) => `*${e.display}*`).join(', ');
+      await sendCmdReply(
+        `🗑️ Dihapus dari daftar titipan: ${names}.\n\n*Urutan list saat ini:*\n${this.formatActiveTeamOrder()}`
+      );
       return true;
     }
 
@@ -1155,7 +1412,10 @@ export class WaAgent {
       );
 
     if (!cleanQuery) {
-      if (info.hasSticker) {
+      if (info.hasStickerAudio) {
+        cleanQuery =
+          'User membalas pesanmu dengan STIKER BERMUSIK / STIKER BERSUARA (tanpa teks). Perhatikan visual/teks di stiker DAN dengarkan audio/suara/musik yang melekat pada stiker ini, lalu balas balik dengan lucu, santai, dan nyambung!';
+      } else if (info.hasSticker) {
         cleanQuery =
           'User membalas pesanmu hanya dengan stiker ini (tanpa teks). Baca teks/ekspresi di dalam gambar stiker lalu balas balik dengan lucu, santai, dan nyambung dengan pesan yang sedang di-reply!';
       } else if (info.hasVideo) {
@@ -1279,11 +1539,19 @@ export class WaAgent {
       historyText ? `[Konteks percakapan terakhir di chat ini]\n${historyText}\n` : '',
       info.quotedText ? `[Pesan yang di-reply]\n${info.quotedText}\n` : '',
       info.hasQuotedImage ? '[User sedang me-reply sebuah GAMBAR — perhatikan gambar terlampir!]\n' : '',
-      info.hasQuotedSticker ? '[User sedang me-reply sebuah STIKER WA — perhatikan gambar stiker terlampir dan tanggapi dengan seru/nyambung!]\n' : '',
+      info.hasQuotedStickerAudio
+        ? '[User sedang me-reply sebuah STIKER BERMUSIK / BERSUARA — perhatikan visual stiker DAN dengarkan audio/musik terlampir!]\n'
+        : info.hasQuotedSticker
+          ? '[User sedang me-reply sebuah STIKER WA — perhatikan gambar stiker terlampir dan tanggapi dengan seru/nyambung!]\n'
+          : '',
       info.hasQuotedVideo ? '[User sedang me-reply sebuah VIDEO — perhatikan visual, teks di layar, dan suara/audio pada video terlampir!]\n' : '',
       info.hasQuotedAudio ? '[User sedang me-reply sebuah VOICE NOTE / AUDIO — dengarkan isi suara/audio terlampir!]\n' : '',
       info.hasImage ? '[User melampirkan GAMBAR langsung bersama pesannya — perhatikan gambar terlampir!]\n' : '',
-      info.hasSticker ? '[User mengirim STIKER WA — perhatikan gambar stiker terlampir!]\n' : '',
+      info.hasStickerAudio
+        ? '[User mengirim STIKER BERMUSIK / BERSUARA — perhatikan visual stiker DAN dengarkan audio/musik terlampir!]\n'
+        : info.hasSticker
+          ? '[User mengirim STIKER WA — perhatikan gambar stiker terlampir!]\n'
+          : '',
       info.hasVideo ? '[User mengirim VIDEO/GIF langsung — perhatikan visual, baca teks di layar, dan dengarkan audio di video terlampir!]\n' : '',
       info.hasAudio ? '[User mengirim VOICE NOTE / AUDIO langsung — dengarkan isi suara/audio terlampir!]\n' : '',
       `[Pesan dari ${senderLabel}]\n${cleanQuery}`,
@@ -1291,15 +1559,24 @@ export class WaAgent {
       .filter(Boolean)
       .join('\n');
 
-    // Unduh media (gambar, stiker, video, atau audio/VN) baik langsung maupun yang di-reply (Gemini Multimodal!)
+    // Unduh media (gambar, stiker, stiker bermusik, video, atau audio/VN) baik langsung maupun yang di-reply (Gemini Multimodal!)
     const parts = [{ text: userPrompt }];
     let attachedMediaKind = null;
+    let embeddedStickerAudioPart = null;
     const mediaSpec = (() => {
       if (info.hasImage) {
         return { kind: 'image', target: info.raw, mime: info.imageMimeType || 'image/jpeg', maxBytes: 8 * 1024 * 1024, declaredBytes: 0 };
       }
       if (info.hasSticker) {
-        return { kind: 'sticker', target: info.raw, mime: info.stickerMimeType || 'image/webp', maxBytes: 8 * 1024 * 1024, declaredBytes: 0 };
+        return {
+          kind: info.hasStickerAudio ? 'audio_sticker' : 'sticker',
+          target: info.raw,
+          mime: info.stickerMimeType || 'image/webp',
+          maxBytes: 8 * 1024 * 1024,
+          declaredBytes: 0,
+          audioTarget: info.stickerAudioRawMsg || null,
+          audioMime: info.stickerAudioMimeType || 'audio/ogg',
+        };
       }
       if (info.hasVideo) {
         return { kind: 'video', target: info.raw, mime: info.videoMimeType || 'video/mp4', maxBytes: 12 * 1024 * 1024, declaredBytes: info.videoFileLength || 0 };
@@ -1311,7 +1588,15 @@ export class WaAgent {
         return { kind: 'image', target: info.quotedRawMsg, mime: info.quotedImageMimeType || 'image/jpeg', maxBytes: 8 * 1024 * 1024, declaredBytes: 0 };
       }
       if (info.hasQuotedSticker) {
-        return { kind: 'sticker', target: info.quotedRawMsg, mime: info.quotedStickerMimeType || 'image/webp', maxBytes: 8 * 1024 * 1024, declaredBytes: 0 };
+        return {
+          kind: info.hasQuotedStickerAudio ? 'audio_sticker' : 'sticker',
+          target: info.quotedRawMsg,
+          mime: info.quotedStickerMimeType || 'image/webp',
+          maxBytes: 8 * 1024 * 1024,
+          declaredBytes: 0,
+          audioTarget: info.quotedStickerAudioRawMsg || null,
+          audioMime: info.quotedStickerAudioMimeType || 'audio/ogg',
+        };
       }
       if (info.hasQuotedVideo) {
         return { kind: 'video', target: info.quotedRawMsg, mime: info.quotedVideoMimeType || 'video/mp4', maxBytes: 12 * 1024 * 1024, declaredBytes: info.quotedVideoFileLength || 0 };
@@ -1338,7 +1623,7 @@ export class WaAgent {
                 ? 'video/mp4'
                 : mediaSpec.kind === 'audio'
                   ? 'audio/ogg'
-                  : mediaSpec.kind === 'sticker'
+                  : mediaSpec.kind === 'sticker' || mediaSpec.kind === 'audio_sticker'
                     ? 'image/webp'
                     : 'image/jpeg');
             parts.push({
@@ -1356,11 +1641,41 @@ export class WaAgent {
             err: err.message,
           });
         }
+
+        // Khusus stiker bermusik (audioStickerMessage Baileys 7.3+): unduh juga trek audio yang melekat!
+        if (mediaSpec.audioTarget) {
+          try {
+            const audioBuf = await this.downloadMedia(mediaSpec.audioTarget);
+            if (Buffer.isBuffer(audioBuf) && audioBuf.length > 0 && audioBuf.length <= 4 * 1024 * 1024) {
+              const cleanAudioMime =
+                String(mediaSpec.audioMime || '')
+                  .split(';')[0]
+                  .trim()
+                  .toLowerCase() || 'audio/ogg';
+              embeddedStickerAudioPart = {
+                inlineData: {
+                  mimeType: cleanAudioMime,
+                  data: audioBuf.toString('base64'),
+                },
+              };
+              parts.push(embeddedStickerAudioPart);
+              attachedMediaKind = 'audio_sticker';
+            }
+          } catch (err) {
+            logger.warn('Gagal mengunduh trek audio pada stiker bermusik (lanjut visual saja)', {
+              err: err.message,
+            });
+          }
+        }
       }
     }
 
     const aiTimeoutMs =
-      attachedMediaKind === 'video' || attachedMediaKind === 'audio' ? 35_000 : null;
+      attachedMediaKind === 'video' ||
+      attachedMediaKind === 'audio' ||
+      attachedMediaKind === 'audio_sticker'
+        ? 35_000
+        : null;
 
     let aiRes;
     try {
@@ -1373,15 +1688,59 @@ export class WaAgent {
         ...(aiTimeoutMs ? { timeoutMs: aiTimeoutMs } : {}),
       });
     } catch (err) {
-      // Fallback aman bila stiker animasi WebP atau codec video/audio ditolak decoder Vision -> ulangi tanpa lampiran biner
-      if (attachedMediaKind === 'sticker' || attachedMediaKind === 'video' || attachedMediaKind === 'audio') {
+      // Fallback 1 (stiker bermusik animasi): jika visual WebP animasi ditolak Gemini,
+      // TETAP kirim trek audionya saja agar bot tetap mendengar isi suara/musik stiker!
+      if (attachedMediaKind === 'audio_sticker' && embeddedStickerAudioPart) {
+        try {
+          logger.warn('Visual stiker bermusik animasi ditolak Vision, mencoba ulang dengan trek audionya saja...', {
+            err: err.message,
+          });
+          attachedMediaKind = 'audio';
+          aiRes = await this.geminiRouter.generate({
+            task: 'chat',
+            systemInstruction,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: `${userPrompt}\n(Catatan: visual stiker gerak WebP tidak terbaca, tapi trek AUDIO/SUARA stikernya terlampir di bawah — dengarkan lalu tanggapi dengan seru dan nyambung!)`,
+                  },
+                  embeddedStickerAudioPart,
+                ],
+              },
+            ],
+            temperature: 0.35,
+            maxOutputTokens: 1536,
+            timeoutMs: 35_000,
+          });
+        } catch (audioErr) {
+          logger.warn('Fallback audio stiker bermusik juga gagal, lanjut teks saja', {
+            err: audioErr.message,
+          });
+          attachedMediaKind = null;
+          aiRes = await this.geminiRouter.generate({
+            task: 'chat',
+            systemInstruction,
+            prompt: `${userPrompt}\n(Catatan: stiker bermusik animasi ini sementara tidak bisa dibaca server AI — beri tahu user dengan santai.)`,
+            temperature: 0.35,
+            maxOutputTokens: 1536,
+          });
+        }
+      } else if (
+        attachedMediaKind === 'sticker' ||
+        attachedMediaKind === 'video' ||
+        attachedMediaKind === 'audio' ||
+        attachedMediaKind === 'audio_sticker'
+      ) {
+        // Fallback aman bila stiker animasi WebP atau codec video/audio ditolak decoder Vision -> ulangi tanpa lampiran biner
         const failedKind = attachedMediaKind;
         logger.warn(`Media (${failedKind}) gagal dibaca Multimodal AI, fallback ke teks saja`, {
           err: err.message,
         });
         attachedMediaKind = null;
         const kindNote =
-          failedKind === 'sticker'
+          failedKind === 'sticker' || failedKind === 'audio_sticker'
             ? 'stiker ini berformat animasi gerak sehingga gambarnya tidak bisa dibaca penuh oleh server AI'
             : failedKind === 'video'
               ? 'format/codec video ini sementara tidak bisa didekode server AI'

@@ -8,13 +8,16 @@ function randomInRange([min, max]) {
 }
 
 export class AutoLister {
-  constructor({ config, sessionStore, sendText, sendPresence, markRead, onNotifyOwner }) {
+  constructor({ config, sessionStore, getTeam, sendText, sendPresence, markRead, onNotifyOwner, onSessionVerified }) {
     this.config = config;
     this.sessionStore = sessionStore;
+    this.getTeam = getTeam || (() => this.config.team || []);
     this.sendText = sendText;
     this.sendPresence = sendPresence || (async () => {});
     this.markRead = markRead || (async () => {});
     this.onNotifyOwner = onNotifyOwner || (async () => {});
+    this.onSessionVerified = onSessionVerified || (() => {});
+    this.verifiedNotifiedSessionIds = new Set();
     this.pendingTimer = null;
     this.typingTimer = null;
     this.typingRefreshTimer = null;
@@ -170,7 +173,21 @@ export class AutoLister {
 
   getActiveTeam(session) {
     const optedOut = new Set(session?.optOutMembers || []);
-    return (this.config.team || []).filter((m) => !optedOut.has(m.display));
+    return (this.getTeam() || []).filter((m) => !optedOut.has(m.display));
+  }
+
+  notifySessionVerifiedOnce(session) {
+    if (!session?.id || this.verifiedNotifiedSessionIds.has(session.id)) return;
+    this.verifiedNotifiedSessionIds.add(session.id);
+    if (this.verifiedNotifiedSessionIds.size > 100) {
+      const oldest = this.verifiedNotifiedSessionIds.values().next().value;
+      if (oldest !== undefined) this.verifiedNotifiedSessionIds.delete(oldest);
+    }
+    try {
+      this.onSessionVerified(session);
+    } catch (err) {
+      logger.warn('Error pada callback onSessionVerified', { err: err.message });
+    }
   }
 
   async executeSend(expectedSessionId, isCorrection = false) {
@@ -292,6 +309,7 @@ export class AutoLister {
       if (session && session.id === sessionId && session.status === 'SUBMITTED') {
         this.sessionStore.setStatus('VERIFIED');
         logger.info('Sesi terverifikasi aman (tidak ada overwrite selama masa pantau).');
+        this.notifySessionVerifiedOnce(session);
       }
       this.watchTimer = null;
     }, watchMs);
@@ -313,7 +331,7 @@ export class AutoLister {
     const trustedEdit = Boolean(fromSelf || isTrustedEditor || isOfficialLecturer);
     const optedOut = new Set(session.optOutMembers || []);
     const previouslyAdded = (session.addedMembers || []).filter((name) => !optedOut.has(name));
-    const presentNow = findPresentTeamMembers(parsed, this.config.team);
+    const presentNow = findPresentTeamMembers(parsed, this.getTeam());
     const missingNow = previouslyAdded.filter((name) => !presentNow.has(name));
 
     this.sessionStore.updateSnapshot({
@@ -356,16 +374,18 @@ export class AutoLister {
           logger.info('Nama tim tetap aman di update list mahasiswa lain!', {
             presentNow: Array.from(presentNow),
           });
+          this.notifySessionVerifiedOnce(session);
         }
         return;
       }
 
       const who = senderName || (isOfficialLecturer ? 'Dosen' : 'pengirim');
 
-      // Aturan 1: Pengirim adalah owner (280), anggota tim (Vinito/Richa), atau dosen
+      // Aturan 1: Pengirim adalah owner (280), anggota tim (Vinito/Richa/titipan), atau dosen
       if (trustedEdit) {
         this.sessionStore.addOptOutMembers(missingNow);
         this.sessionStore.setStatus('VERIFIED');
+        this.notifySessionVerifiedOnce(session);
         logger.info('Nama dihapus oleh owner/tim/dosen — dicatat opt-out, TIDAK ditambahkan ulang.', {
           sender: who,
           removed: missingNow,

@@ -1,5 +1,6 @@
 {
   "mode": "TEST",
+  "testSandboxEnabled": false,
   "dryRun": true,
   "usePairingCode": false,
   "pairingPhoneNumber": "",
@@ -79,6 +80,8 @@
     ],
     "allowNaturalChatInOwnerDm": true,
     "forwardBimbinganToOwnerDm": true,
+    "respondToMentionsInGroups": true,
+    "respondToRepliesInGroups": true,
     "infoGroup": {
       "nameMatch": "infoo",
       "jid": null

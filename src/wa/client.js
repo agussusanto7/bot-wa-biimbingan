@@ -47,12 +47,17 @@ const groupMetadataCache = createSimpleCache(100, 60 * 60 * 1000);
 const recentMessagesCache = createSimpleCache(300, 60 * 60 * 1000);
 
 function msgCacheKey(key = {}) {
+  return `${normalizeJid(key.remoteJid || '')}:${key.id || ''}:${key.fromMe ? 'me' : 'them'}`;
+}
+
+function msgCacheFallbackKey(key = {}) {
   return `${normalizeJid(key.remoteJid || '')}:${key.id || ''}`;
 }
 
 export function rememberMessage(msg) {
   if (!msg?.key?.id || !msg?.message) return;
   recentMessagesCache.set(msgCacheKey(msg.key), msg.message);
+  recentMessagesCache.set(msgCacheFallbackKey(msg.key), msg.message);
 }
 
 export function cacheGroupMetadata(meta) {
@@ -82,7 +87,6 @@ export async function createWhatsAppClient({ config, onReady, onMessages, onMess
       ...(version ? { version } : {}),
       auth: state,
       logger: pino({ level: 'silent' }),
-      printQRInTerminal: false,
       browser: Browsers.windows('Desktop'),
       syncFullHistory: false,
       markOnlineOnConnect: false,
@@ -92,7 +96,8 @@ export async function createWhatsAppClient({ config, onReady, onMessages, onMess
       retryRequestDelayMs: 500,
       shouldIgnoreJid: (jid) => jid === 'status@broadcast' || jid?.endsWith('@newsletter'),
       cachedGroupMetadata: async (jid) => groupMetadataCache.get(normalizeJid(jid)),
-      getMessage: async (key) => recentMessagesCache.get(msgCacheKey(key)),
+      getMessage: async (key) =>
+        recentMessagesCache.get(msgCacheKey(key)) || recentMessagesCache.get(msgCacheFallbackKey(key)),
     });
 
     currentSock = sock;
