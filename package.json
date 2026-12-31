@@ -7,6 +7,11 @@
   "scripts": {
     "start": "node src/index.js",
     "list-groups": "node src/index.js --list-groups",
+    "bot:bg": "cmd /c scripts\\start-background.cmd",
+    "bot:stop": "cmd /c scripts\\stop-bot.cmd",
+    "bot:status": "cmd /c scripts\\status-bot.cmd",
+    "autostart:install": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-autostart.ps1",
+    "autostart:uninstall": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall-autostart.ps1",
     "test": "node scripts/test-parser.js && node scripts/test-agent.js",
     "test:parser": "node scripts/test-parser.js",
     "test:agent": "node scripts/test-agent.js",

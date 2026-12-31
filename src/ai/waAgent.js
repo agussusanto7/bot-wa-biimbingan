@@ -12,7 +12,7 @@ const GROUP_COMMANDS = [
 ];
 const OWNER_COMMANDS = [
   ...GROUP_COMMANDS,
-  'bimbingan', 'update-uas', 'update-uts', 'watch-url', 'log',
+  'bimbingan', 'status', 'update-uas', 'update-uts', 'watch-url', 'log',
   'aktifkan-grup', 'matikan-grup',
   'titip', 'acc', 'tolak', 'batal', 'tim',
 ];
@@ -64,6 +64,7 @@ export class WaAgent {
     titipStore = null,
     usageLogger = null,
     onNotifyOwner = null,
+    getBotStatus = null,
     resolveChatName = null,
     resolveSenderPhone = null,
     onDynamicGroupChange = null,
@@ -83,6 +84,7 @@ export class WaAgent {
     this.titipStore = titipStore;
     this.usageLogger = usageLogger;
     this.onNotifyOwner = onNotifyOwner || (async () => {});
+    this.getBotStatus = getBotStatus || (() => ({ startedAtMs: Date.now(), pid: process.pid, pipelines: [] }));
     this.resolveChatName = resolveChatName || (() => '');
     this.resolveSenderPhone = resolveSenderPhone || (() => '');
     this.onDynamicGroupChange = onDynamicGroupChange || (() => {});
@@ -729,6 +731,7 @@ export class WaAgent {
     if (this.isOwnerScope(scope)) {
       lines.push('');
       lines.push('*Khusus Owner (Pribadi)*');
+      lines.push('`!status` — Cek bot masih hidup, lama aktif (uptime), & jalur aktif');
       lines.push('`!bimbingan` — Cek status sesi bimbingan Bu Nurhay terakhir');
       lines.push('`!tim` — Lihat tim inti + daftar titipan & permintaan menunggu ACC');
       lines.push('`!titip` Ilham — Langsung tambahkan nama titipan (1x pakai, auto-reset habis bimbingan)');
@@ -1175,6 +1178,35 @@ export class WaAgent {
         blocks.push(formatSessionBlock('📋 *Status Sesi Bimbingan Terakhir (Pribadi)*', activeProd));
       }
       await sendCmdReply(blocks.join('\n\n'));
+      return true;
+    }
+
+    // !status -> STRICT OWNER ONLY: cek cepat dari HP apakah laptop & bot masih hidup!
+    if (cmd === 'status') {
+      if (!this.isOwnerScope(scope)) {
+        await sendCmdReply('🔒 Status server bot hanya untuk owner.');
+        return true;
+      }
+      const st = this.getBotStatus() || {};
+      const upSec = Math.max(0, Math.floor((Date.now() - (st.startedAtMs || Date.now())) / 1000));
+      const h = Math.floor(upSec / 3600);
+      const m = Math.floor((upSec % 3600) / 60);
+      const s = upSec % 60;
+      const uptimeStr = h > 0 ? `${h} jam ${m} menit` : m > 0 ? `${m} menit ${s} detik` : `${s} detik`;
+      const pipeLines = (st.pipelines || []).map(
+        (p) => `• ${p.mode === 'TEST' ? '🧪 [TEST]' : '[PROD]'} ${p.subject} (${p.locked ? 'terkunci' : 'belum terkunci'})`
+      );
+      const msg = [
+        '🟢 *Bot WA Aktif & Siap Siaga!*',
+        `• Waktu server: ${formatWibDateTime(Date.now())}`,
+        `• Uptime: *${uptimeStr}* (PID ${st.pid || process.pid})`,
+        `• Mode: *${st.dryRun ? 'DRY-RUN' : 'FULL AUTO LIVE'}*`,
+        ...(pipeLines.length > 0 ? ['', '*Jalur Bimbingan:*', ...pipeLines] : []),
+        '',
+        '*Tim Auto-List Aktif:*',
+        this.formatActiveTeamOrder(),
+      ].join('\n');
+      await sendCmdReply(msg);
       return true;
     }
 

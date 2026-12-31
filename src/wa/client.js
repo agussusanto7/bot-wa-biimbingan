@@ -69,6 +69,8 @@ export async function createWhatsAppClient({ config, onReady, onMessages, onMess
   let currentSock = null;
   let shouldReconnect = true;
   let reconnectTimer = null;
+  let hasConnectedOnce = false;
+  let lastDisconnectMeta = null;
 
   async function startSocket() {
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
@@ -145,9 +147,15 @@ export async function createWhatsAppClient({ config, onReady, onMessages, onMess
       if (connection === 'open') {
         const meJid = normalizeJid(sock.user?.id || '');
         logger.info('Terhubung ke WhatsApp!', { me: meJid, name: sock.user?.name || '' });
+        const connMeta = {
+          isReconnect: hasConnectedOnce,
+          lastDisconnect: lastDisconnectMeta,
+        };
+        hasConnectedOnce = true;
+        lastDisconnectMeta = null;
         if (onReady) {
           try {
-            await onReady(sock);
+            await onReady(sock, connMeta);
           } catch (err) {
             logger.error('Error di handler onReady', { err: err.message });
           }
@@ -157,9 +165,11 @@ export async function createWhatsAppClient({ config, onReady, onMessages, onMess
       if (connection === 'close') {
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+        const reason = lastDisconnect?.error?.message || 'unknown';
+        lastDisconnectMeta = { atMs: Date.now(), statusCode, reason };
         logger.warn('Koneksi WhatsApp tertutup.', {
           statusCode,
-          reason: lastDisconnect?.error?.message || 'unknown',
+          reason,
         });
 
         if (isLoggedOut) {
@@ -171,14 +181,18 @@ export async function createWhatsAppClient({ config, onReady, onMessages, onMess
         }
 
         if (shouldReconnect) {
-          logger.info('Mencoba reconnect dalam 3 detik...');
-          reconnectTimer = setTimeout(() => {
-            reconnectTimer = null;
-            if (!shouldReconnect) return;
-            startSocket().catch((err) => {
-              logger.error('Reconnect gagal', { err: err.message });
-            });
-          }, 3000);
+          const scheduleRetry = (delayMs = 3000) => {
+            logger.info(`Mencoba reconnect dalam ${Math.round(delayMs / 1000)} detik...`);
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = null;
+              if (!shouldReconnect) return;
+              startSocket().catch((err) => {
+                logger.error('Reconnect gagal, menjadwalkan ulang...', { err: err.message });
+                if (shouldReconnect) scheduleRetry(5000);
+              });
+            }, delayMs);
+          };
+          scheduleRetry(3000);
         }
       }
     });

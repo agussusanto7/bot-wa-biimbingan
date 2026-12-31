@@ -1316,6 +1316,20 @@ try {
     assert.match(replies[2].text, /Belum ada sesi aktif/);
     assert.match(replies[2].text, /\[TEST — bot wa\]/);
     assert.match(replies[2].text, /SUBMITTED/);
+
+    // !status di Self-Chat menampilkan status hidup bot + uptime
+    const statusSelf = await safeAgent.handleMessage({
+      id: 's-6',
+      remoteJid: '6280000000001@s.whatsapp.net',
+      fromMe: true,
+      participant: '6280000000001@s.whatsapp.net',
+      pushName: 'Owner',
+      text: '!status',
+      mentionedJids: [],
+    });
+    assert.equal(statusSelf, true);
+    assert.match(replies[3].text, /Bot WA Aktif & Siap Siaga/);
+    assert.match(replies[3].text, /Uptime:/);
   });
 
   // === 13. Cara 3: !titip <Nama> -> Owner !acc / !tolak / !batal / !tim + Anti-Spam + Auto-Reset 1x Pakai ===
@@ -1522,7 +1536,10 @@ try {
       mode: 'PROD',
     });
     prodLister.scheduleAttempt({ isCorrection: false });
-    await new Promise((r) => setTimeout(r, 150));
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && prodSessionStore.getActiveSession()?.status !== 'VERIFIED') {
+      await new Promise((r) => setTimeout(r, 40));
+    }
 
     assert.equal(sentGroupLists.length, 1);
     assert.match(sentGroupLists[0], /1\. Vinito/);

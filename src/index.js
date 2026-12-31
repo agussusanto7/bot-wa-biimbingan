@@ -1,5 +1,7 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { loadEnv } from './utils/env.js';
 import { loadConfig } from './config.js';
 import {
@@ -17,7 +19,7 @@ import { SessionStore } from './engine/sessionStore.js';
 import { AutoLister } from './engine/autoLister.js';
 import { GeminiRouter } from './ai/geminiRouter.js';
 import { ScheduleManager } from './services/scheduleManager.js';
-import { ReminderStore } from './services/reminderStore.js';
+import { ReminderStore, formatWibDateTime } from './services/reminderStore.js';
 import { GroupMemory } from './services/groupMemory.js';
 import { TitipStore } from './services/titipStore.js';
 import { WaAgent } from './ai/waAgent.js';
@@ -27,6 +29,73 @@ import { logger, beep } from './utils/logger.js';
 loadEnv();
 
 const LIST_GROUPS_ONLY = process.argv.includes('--list-groups');
+const PID_LOCK_PATH = path.resolve(process.cwd(), 'data', 'bot.pid');
+const EXIT_ALREADY_RUNNING = 42;
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function isNodeProcessPid(pid) {
+  if (!isProcessAlive(pid)) return false;
+  if (process.platform !== 'win32') return true;
+  try {
+    const out = execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], {
+      encoding: 'utf-8',
+      timeout: 3000,
+      windowsHide: true,
+    });
+    return /"node\.exe"/i.test(out);
+  } catch {
+    return false;
+  }
+}
+
+function acquireSingleInstanceLock() {
+  try {
+    if (fs.existsSync(PID_LOCK_PATH)) {
+      const stat = fs.statSync(PID_LOCK_PATH);
+      const systemBootMs = Date.now() - os.uptime() * 1000;
+      const existingPid = Number(String(fs.readFileSync(PID_LOCK_PATH, 'utf-8')).trim());
+      const writtenAfterBoot = stat.mtimeMs >= systemBootMs - 10_000;
+
+      if (
+        existingPid &&
+        existingPid !== process.pid &&
+        writtenAfterBoot &&
+        isNodeProcessPid(existingPid)
+      ) {
+        logger.warn(
+          `Bot sudah berjalan di proses lain (node PID ${existingPid}). Keluar agar tidak bentrok WhatsApp (440 Conflict).`
+        );
+        process.exit(EXIT_ALREADY_RUNNING);
+      }
+    }
+    const dir = path.dirname(PID_LOCK_PATH);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(PID_LOCK_PATH, String(process.pid), 'utf-8');
+  } catch (err) {
+    logger.warn('Gagal membuat file lock PID (lanjut berjalan)', { err: err.message });
+  }
+}
+
+function releaseSingleInstanceLock() {
+  try {
+    if (!fs.existsSync(PID_LOCK_PATH)) return;
+    const storedPid = Number(String(fs.readFileSync(PID_LOCK_PATH, 'utf-8')).trim());
+    if (storedPid === process.pid) {
+      fs.unlinkSync(PID_LOCK_PATH);
+    }
+  } catch {
+    // abaikan
+  }
+}
 
 function isTriggerSender(info, senderConfig, participantMeta = null) {
   if (senderConfig.allowAnySenderInTest) {
@@ -87,6 +156,9 @@ function buildParticipantMap(groupMeta) {
 }
 
 async function main() {
+  acquireSingleInstanceLock();
+  process.on('exit', releaseSingleInstanceLock);
+
   const config = loadConfig();
   const assistantCfg = config.assistant || { enabled: false };
   const ummCfg = config.ummSchedule || { enabled: false };
@@ -105,6 +177,9 @@ async function main() {
     team: config.team.map((m) => m.display),
   });
 
+  const startedAtMs = Date.now();
+  let lastReconnectNotifMs = 0;
+  let isShuttingDown = false;
   let activeSock = null;
   let infoGroupJid = assistantCfg.infoGroup?.jid ? normalizeJid(assistantCfg.infoGroup.jid) : null;
   const ownerDmJid = normalizeJid(assistantCfg.ownerDmJid || '');
@@ -450,6 +525,16 @@ async function main() {
     titipStore,
     usageLogger,
     onNotifyOwner: async (msg) => notifyOwnerPrivate(msg),
+    getBotStatus: () => ({
+      startedAtMs,
+      pid: process.pid,
+      dryRun: Boolean(config.dryRun),
+      pipelines: bimbinganPipelines.map((p) => ({
+        mode: p.modeName,
+        subject: p.groupSubject || p.groupConfig?.nameMatch || p.groupJid || '-',
+        locked: Boolean(p.groupJid),
+      })),
+    }),
     onDynamicGroupChange: saveDynamicGroup,
     resolveChatName: (jid) => groupDirectory.get(normalizeJid(jid))?.subject || '',
     resolveSenderPhone: (remoteJid, info) => {
@@ -472,7 +557,7 @@ async function main() {
 
   const client = await createWhatsAppClient({
     config,
-    onReady: async (sock) => {
+    onReady: async (sock, connMeta = {}) => {
       activeSock = sock;
       if (ownerDmJid && normalizeJid(sock.user?.id || '') === ownerDmJid && sock.user?.lid) {
         rememberOwnerDmLid(sock.user.lid);
@@ -675,6 +760,38 @@ async function main() {
           ? 'Auto-List Bimbingan SIAP (DRY-RUN: cetak draft di terminal).'
           : 'Auto-List Bimbingan SIAP (FULL AUTO LIVE!).'
       );
+
+      // Kirim notifikasi status Online / Reconnect ke "Pesan ke diri sendiri" (280)
+      if (!LIST_GROUPS_ONLY && assistantCfg.notifyLifecycleToOwnerDm !== false) {
+        const nowStr = formatWibDateTime(Date.now());
+        if (!connMeta.isReconnect) {
+          const pipeSummary = bimbinganPipelines
+            .map((p) => `${p.isTestMode ? '🧪 [TEST]' : '[PROD]'} ${p.groupSubject || p.groupConfig?.nameMatch || '-'}${p.groupJid ? '' : ' (belum ditemukan)'}`)
+            .join(' + ');
+          const teamNames = titipStore
+            .getMergedTeam(config.team)
+            .map((m) => (m.isTitip ? `${m.display} (titip)` : m.display))
+            .join(', ');
+          void notifyOwnerPrivate(
+            `🟢 *Bot WA Online & Siap Siaga!*\n` +
+              `• Waktu: ${nowStr}\n` +
+              `• Jalur: ${pipeSummary}\n` +
+              `• Tim auto-list: ${teamNames}\n` +
+              `• Mode: ${config.dryRun ? 'DRY-RUN' : 'FULL AUTO LIVE'} (PID ${process.pid})\n` +
+              `_(Ketik \`!status\` kapan saja di chat ini untuk cek bot masih hidup.)_`
+          );
+        } else if (Date.now() - lastReconnectNotifMs >= 5 * 60_000) {
+          lastReconnectNotifMs = Date.now();
+          const disc = connMeta.lastDisconnect;
+          const downSec = disc?.atMs ? Math.max(1, Math.round((Date.now() - disc.atMs) / 1000)) : null;
+          void notifyOwnerPrivate(
+            `🔄 *Bot WA Tersambung Kembali!*\n` +
+              `• Waktu: ${nowStr}\n` +
+              (disc?.reason ? `• Penyebab putus: ${disc.reason}${downSec ? ` (${downSec} dtk)` : ''}\n` : '') +
+              `• Status: Kembali siaga penuh (PID ${process.pid}).`
+          );
+        }
+      }
     },
 
     onMessages: async (sock, { messages, type }) => {
@@ -942,19 +1059,40 @@ async function main() {
     },
   });
 
-  const shutdown = () => {
-    logger.info('Menghentikan bot dengan aman...');
+  const shutdown = async (signal = 'STOP') => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    logger.info(`Menghentikan bot dengan aman (${signal})...`);
+
+    if (!LIST_GROUPS_ONLY && activeSock && assistantCfg.notifyLifecycleToOwnerDm !== false) {
+      const nowStr = formatWibDateTime(Date.now());
+      try {
+        await Promise.race([
+          notifyOwnerPrivate(
+            `🔴 *Bot WA Dimatikan*\n` +
+              `• Waktu: ${nowStr}\n` +
+              `• Penyebab: Stop / Shutdown normal (${signal})`
+          ),
+          new Promise((resolve) => setTimeout(resolve, 3500)),
+        ]);
+      } catch {
+        // abaikan jika socket sudah tertutup
+      }
+    }
+
     for (const p of bimbinganPipelines) {
       p.autoLister?.cancelPending('SHUTDOWN');
     }
     scheduleManager.stopWatchers();
     reminderStore.stop();
     client.stop();
+    releaseSingleInstanceLock();
     process.exit(0);
   };
 
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', () => { void shutdown('SIGINT'); });
+  process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
+  process.on('SIGBREAK', () => { void shutdown('SIGBREAK'); });
 }
 
 process.on('unhandledRejection', (reason) => {

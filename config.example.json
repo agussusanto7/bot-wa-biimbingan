@@ -80,6 +80,7 @@
     ],
     "allowNaturalChatInOwnerDm": true,
     "forwardBimbinganToOwnerDm": true,
+    "notifyLifecycleToOwnerDm": true,
     "respondToMentionsInGroups": true,
     "respondToRepliesInGroups": true,
     "infoGroup": {
